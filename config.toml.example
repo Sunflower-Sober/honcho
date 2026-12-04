@@ -47,6 +47,10 @@ CONNECT_TIMEOUT_SECONDS = 2
 # Covers the whole search; a search that runs out returns 504. A lower
 # statement_timeout already set on the database or role is kept.
 SEARCH_STATEMENT_TIMEOUT_MS = 60000
+# API service only: the requests one instance runs at once. Sets the pool to
+# that many connections plus the same again as overflow (POOL_SIZE and
+# MAX_OVERFLOW are then ignored). A pool timeout returns 503 with Retry-After.
+# API_CONCURRENCY = 20
 # Seconds a migrator waits for another migrator's lock before failing.
 MIGRATION_LOCK_WAIT_SECONDS = 300
 

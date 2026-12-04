@@ -18,6 +18,7 @@ from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy.exc import DataError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from src._version import HONCHO_VERSION
 from src.backlog import DeriverMetricsPoller
@@ -340,6 +341,28 @@ async def data_exception_handler(request: Request, exc: DataError):
             content={"detail": "Request contains a value that cannot be stored"},
         )
     return await global_exception_handler(request, exc)
+
+
+# Seconds a client should wait before retrying after a pool timeout.
+POOL_TIMEOUT_RETRY_AFTER_SECONDS = 2
+
+
+@app.exception_handler(PoolTimeoutError)
+async def pool_timeout_handler(request: Request, _exc: PoolTimeoutError):
+    """503 with Retry-After when no pooled connection came free in DB.POOL_TIMEOUT.
+
+    The instance is busy, not broken: the caller can retry or fall back. Logged at
+    WARNING without the exception, which only repeats the pool's limits.
+    """
+    route = get_route_template(request)
+    logger.warning("DB pool timeout: route=%s", route, extra={"route": route})
+    if settings.METRICS.ENABLED:
+        prometheus_metrics.record_db_pool_timeout()
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database busy, retry later"},
+        headers={"Retry-After": str(POOL_TIMEOUT_RETRY_AFTER_SECONDS)},
+    )
 
 
 @app.exception_handler(Exception)

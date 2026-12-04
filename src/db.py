@@ -46,6 +46,17 @@ tenant_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 engine_kwargs = {}
 
+
+def api_pool_size() -> int:
+    """POOL_SIZE, or the API's concurrency when DB.API_CONCURRENCY is set."""
+    return settings.DB.API_CONCURRENCY or settings.DB.POOL_SIZE
+
+
+def api_max_overflow() -> int:
+    """MAX_OVERFLOW, or the API's concurrency again (post-response work) when set."""
+    return settings.DB.API_CONCURRENCY or settings.DB.MAX_OVERFLOW
+
+
 if settings.DB.POOL_CLASS == "null":
     engine_kwargs["poolclass"] = NullPool
 else:
@@ -53,8 +64,8 @@ else:
     engine_kwargs.update(  # pyright: ignore
         {
             "pool_pre_ping": settings.DB.POOL_PRE_PING,
-            "pool_size": settings.DB.POOL_SIZE,
-            "max_overflow": settings.DB.MAX_OVERFLOW,
+            "pool_size": api_pool_size(),
+            "max_overflow": api_max_overflow(),
             "pool_timeout": settings.DB.POOL_TIMEOUT,
             "pool_recycle": settings.DB.POOL_RECYCLE,
             "pool_use_lifo": settings.DB.POOL_USE_LIFO,

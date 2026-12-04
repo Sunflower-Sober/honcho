@@ -34,11 +34,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import models
 from src.config import settings
 from src.crud.lifecycle import live_document_row, live_message_row
-from src.dependencies import tracked_db
 from src.utils import keyword as kw
+from src.utils.search import BoundedSession, search_db
 from src.utils.temporal import asks_about_past
 
 logger = logging.getLogger(__name__)
+
+
+def cast_session(db: Any) -> AsyncSession:
+    """A BoundedSession where the helpers take an AsyncSession (it has their two methods)."""
+    return db
 
 VECTOR_TOP = 50  # per corpus; RRF barely moves past rank 50 (1/110 vs 1/61)
 KEYWORD_CAP = 1000  # OR-matches read for BM25; df is exact below this
@@ -322,7 +327,12 @@ async def hybrid_peer_context(
     budget = max_tokens or settings.TEMPORAL.DEFAULT_MAX_TOKENS
     skip = settings.TEMPORAL.SKIP_RECENT_MESSAGES if skip_recent_messages is None else skip_recent_messages
     past = asks_about_past(query)
-    async with tracked_db("peers.context.hybrid", read_only=True) as db:
+    # One time budget for the whole recall (TEMPORAL.CONTEXT_TIMEOUT_MS), enforced by
+    # Postgres: every statement is capped at the time the recall has left. A recall the
+    # caller has given up on then stops and gives its pooled connection back, instead of
+    # running on under load (SearchTimeoutError, 504).
+    async with search_db("peers.context.hybrid", budget_ms=settings.TEMPORAL.CONTEXT_TIMEOUT_MS) as raw_db:
+        db = cast_session(BoundedSession(raw_db))
         ref = _aware(reference_time) or await _reference_time(db, workspace_name, observed)
         words = kw.query_words(query)
         lexemes, word_lex = await _lexemes(db, query, words)

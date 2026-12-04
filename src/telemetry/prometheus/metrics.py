@@ -151,6 +151,18 @@ ingest_records_counter = NamespacedCounter(
     ["namespace", "outcome", "reason"],
 )
 
+temporal_supersede_given_up_counter = NamespacedCounter(
+    "temporal_supersede_given_up",
+    "Conclusions marked done without a supersede check after the step's LLM run failed MAX_ATTEMPTS times, by the last failure's reason (json_invalid, timeout, http, other); such a fact can stay current although a later one replaced it",
+    ["namespace", "reason"],
+)
+
+db_pool_timeouts_counter = NamespacedCounter(
+    "db_pool_timeouts",
+    "API requests answered 503 because no pooled DB connection came free within DB_POOL_TIMEOUT",
+    ["namespace"],
+)
+
 pagination_offset_shim_counter = NamespacedCounter(
     "pagination_offset_shim",
     "Offset-paginated list requests served by the offset shim, by outcome: first (page 1, always a fresh query), hit (sought from a stored position) or miss (no stored position, so an OFFSET query)",
@@ -524,6 +536,18 @@ class PrometheusMetrics:
         except Exception as e:
             self._handle_metric_error("record_ingest_records", e)
 
+    def record_temporal_given_up(self, *, reason: str, count: int) -> None:
+        try:
+            temporal_supersede_given_up_counter.labels(reason=reason).inc(count)
+        except Exception as e:
+            self._handle_metric_error("record_temporal_given_up", e)
+
+    def record_db_pool_timeout(self) -> None:
+        try:
+            db_pool_timeouts_counter.labels().inc()
+        except Exception as e:
+            self._handle_metric_error("record_db_pool_timeout", e)
+
     def record_pagination_offset_shim(self, outcome: PaginationShimOutcomes) -> None:
         try:
             pagination_offset_shim_counter.labels(outcome=outcome.value).inc()
@@ -841,7 +865,13 @@ class PrometheusMetrics:
             if settings.DERIVER.SCHEDULER == "api":
                 self._initialize_backfill_pending()
 
+            self._touch(db_pool_timeouts_counter)
+
         elif instance_type == "deriver":
+            from src.crud.temporal_facts import GIVE_UP_REASONS
+
+            for reason in GIVE_UP_REASONS:
+                self._touch(temporal_supersede_given_up_counter, reason=reason)
             # deriver tokens: only the valid (token_type, component) tuples per
             # task_type (see _DERIVER_TOKEN_COMBOS_BY_TASK).
             for task_type_value, combos in _DERIVER_TOKEN_COMBOS_BY_TASK.items():

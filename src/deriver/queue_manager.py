@@ -408,6 +408,29 @@ class QueueManager:
     # Polling and Scheduling #
     ##########################
 
+    def _maybe_temporal_sweep(self) -> None:
+        """sam-temporal: every SWEEP_INTERVAL_SECONDS, one background sweep for collections
+        whose pending conclusions nobody is processing (crud/temporal_facts.sweep_pending):
+        a worker that found the lease taken, or a holder that failed, crashed or ran out of
+        runs, leaves them there. At most one sweep runs per process; it never blocks polling."""
+        from src.crud.temporal_facts import SWEEP_INTERVAL_SECONDS, sweep_pending
+
+        task = getattr(self, "_temporal_sweep_task", None)
+        if task is not None and not task.done():
+            return
+        last = getattr(self, "_temporal_sweep_at", None)
+        if last is not None and time.monotonic() - last < SWEEP_INTERVAL_SECONDS:
+            return
+        self._temporal_sweep_at = time.monotonic()
+
+        async def run() -> None:
+            try:
+                await sweep_pending()
+            except Exception:  # noqa: BLE001
+                logger.exception("temporal sweep failed")
+
+        self._temporal_sweep_task = asyncio.create_task(run())
+
     async def _maybe_cleanup_stale_work_units(self) -> None:
         """Run stale-work-unit cleanup at most once per (jittered) interval.
 
@@ -634,6 +657,7 @@ class QueueManager:
                     continue
 
                 try:
+                    self._maybe_temporal_sweep()
                     if settings.DERIVER.SCHEDULER == "deriver":
                         await self._maybe_cleanup_stale_work_units()
                     claimed_work_units = await self.get_and_claim_work_units()

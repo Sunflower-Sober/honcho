@@ -12,6 +12,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Identity,
@@ -215,6 +216,18 @@ session_peers_table = Table(
     ),
     postgresql_partition_by="HASH (tenant_id)",
 )
+
+
+@final
+class TemporalRunSlot(Base):
+    """sam-temporal: one of TEMPORAL_MAX_CONCURRENT_RUNS slots for supersede runs across the
+    deriver (src/crud/temporal_facts.py take_slot). A lease in a row, not a lock, so a run
+    holds no connection while it waits on the LLM. Cross-tenant service state."""
+
+    __tablename__: str = "temporal_run_slots"
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    until: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
 
 
 @final
@@ -1072,6 +1085,17 @@ class Document(Base, TenantPartitioned):
             "workspace_name",
             text("to_tsvector('english', content)"),
             postgresql_using="gin",
+        ),
+        # Conclusions still waiting for the temporal step, for the deriver's sweep
+        # (sam-temporal fork, revision d5e1a7c3b9f2).
+        Index(
+            "ix_documents_temporal_pending",
+            "tenant_id",
+            "workspace_name",
+            "observer",
+            "observed",
+            "created_at",
+            postgresql_where=text("recorded_at IS NULL AND deleted_at IS NULL"),
         ),
         Index(
             "ix_documents_tenant_content_trgm",

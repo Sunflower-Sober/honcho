@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
 from src.config import settings
+from src.db import api_max_overflow, api_pool_size
 from src.dependencies import service_db, tracked_db
 from src.dreamer.dream_scheduler import get_dream_scheduler
 from src.exceptions import ValidationException
@@ -35,7 +36,7 @@ _ConfigT = TypeVar("_ConfigT", bound=BaseModel)
 # Caps the queue writes one process runs at once, so a burst of enqueues
 # cannot take every pooled DB connection from request handlers.
 _ENQUEUE_DB_SLOTS = asyncio.Semaphore(
-    max(1, (settings.DB.POOL_SIZE + settings.DB.MAX_OVERFLOW) // 4)
+    max(1, (api_pool_size() + api_max_overflow()) // 4)
 )
 
 

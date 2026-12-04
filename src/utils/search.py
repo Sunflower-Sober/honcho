@@ -49,8 +49,11 @@ _SEARCH_DEADLINE = "search_deadline"
 
 
 @asynccontextmanager
-async def search_db(operation_name: str) -> AsyncGenerator[AsyncSession]:
-    """A session for one message search, bounded by ``DB.SEARCH_STATEMENT_TIMEOUT_MS``.
+async def search_db(
+    operation_name: str, *, budget_ms: int | None = None
+) -> AsyncGenerator[AsyncSession]:
+    """A session for one message search, bounded by ``DB.SEARCH_STATEMENT_TIMEOUT_MS``
+    (or ``budget_ms`` when given; 0 disables it).
 
     The limit is a budget for the whole search, not for each statement: callers
     run ``bound_search_statement`` before each statement, which caps that
@@ -74,7 +77,8 @@ async def search_db(operation_name: str) -> AsyncGenerator[AsyncSession]:
     # runaway running with nothing waiting for it.
     # endregion
     async with tracked_db(operation_name) as db:
-        budget_ms = settings.DB.SEARCH_STATEMENT_TIMEOUT_MS
+        if budget_ms is None:
+            budget_ms = settings.DB.SEARCH_STATEMENT_TIMEOUT_MS
         try:
             if budget_ms:
                 server_ms = await _server_statement_timeout_ms(db)
@@ -118,6 +122,26 @@ async def bound_search_statement(db: AsyncSession) -> None:
     await db.execute(
         select(func.set_config("statement_timeout", f"{remaining_ms}ms", True))
     )
+
+
+class BoundedSession:
+    """A ``search_db`` session whose every ``execute`` and ``scalar`` is first capped at the
+    time the whole search has left (bound_search_statement). For code that runs many
+    statements, so none of them can run past the budget. Other attributes pass through."""
+
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        await bound_search_statement(self._db)
+        return await self._db.execute(*args, **kwargs)
+
+    async def scalar(self, *args: Any, **kwargs: Any) -> Any:
+        await bound_search_statement(self._db)
+        return await self._db.scalar(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._db, name)
 
 
 def _uses_pgvector_message_search() -> bool:

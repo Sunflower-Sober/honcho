@@ -768,6 +768,12 @@ class DBSettings(HonchoSettings):
         300  # seconds (max 2 hours)
     )
     POOL_USE_LIFO: bool = True
+    # Set on the API service only: the requests one instance runs at once (Cloud Run
+    # concurrency). The pool is then that many connections plus the same again as
+    # overflow, for the work that runs after a response (immediate embedding, dream
+    # cancels), which the concurrency limit does not count. POOL_SIZE and
+    # MAX_OVERFLOW are ignored then.
+    API_CONCURRENCY: Annotated[int | None, Field(default=None, gt=0, le=500)] = None
     SQL_DEBUG: bool = False
     TRACING: bool = False
 
@@ -1388,6 +1394,15 @@ class TemporalSettings(HonchoSettings):
     SKIP_RECENT_MESSAGES: Annotated[int, Field(ge=0)] = 15
     # Without max_tokens on the request, at most this many tokens of memories.
     DEFAULT_MAX_TOKENS: Annotated[int, Field(gt=0)] = 1500
+    # Time budget (ms) for one hybrid recall, enforced by Postgres; 0 disables it. Keep
+    # it under the caller's own timeout, so a recall the caller gave up on stops and
+    # frees its connection. Out of time: 504.
+    CONTEXT_TIMEOUT_MS: Annotated[int, Field(ge=0, le=600_000)] = 20_000
+    # Supersede runs (a backlog pass or a sweep) working at once across every deriver process;
+    # 0 = no cap. They compete with recall for Postgres. A slot is held for one run (one LLM
+    # call), then given back. A pass that finds every slot taken leaves its rows pending for
+    # the sweep (SWEEP_INTERVAL_SECONDS).
+    MAX_CONCURRENT_RUNS: Annotated[int, Field(ge=0, le=1000)] = 2
 
 
 class MetricsSettings(HonchoSettings):

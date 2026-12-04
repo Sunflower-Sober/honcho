@@ -1,0 +1,627 @@
+"""sam-temporal: the supersede step's collection lease, its exit paths and the sweep, against a real
+Postgres."""
+
+import asyncio
+import datetime as dt
+import logging
+import math
+from typing import Any
+
+import pytest
+from nanoid import generate as generate_nanoid
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src import models
+from src.crud import temporal_facts as T
+
+DIM = 1536
+
+
+def unit(i: int, mix: float = 0.0, j: int = 1) -> list[float]:
+    """A unit vector on axis i, turned towards axis j by `mix` (cosine distance 1 - cos)."""
+    v = [0.0] * DIM
+    v[i] = math.cos(mix)
+    v[j] += math.sin(mix)
+    return v
+
+
+class FakeResponse:
+    def __init__(self, content: Any):
+        self.content, self.input_tokens, self.output_tokens = content, 0, 0
+
+
+async def make_collection(db: AsyncSession) -> tuple[str, str, str]:
+    ws = str(generate_nanoid())
+    db.add(models.Workspace(name=ws))
+    db.add(models.Peer(name="u", workspace_name=ws))
+    await db.flush()
+    db.add(models.Collection(workspace_name=ws, observer="u", observed="u"))
+    await db.flush()
+    return ws, "u", "u"
+
+
+async def add_fact(db: AsyncSession, ws: str, content: str, emb: list[float], *, processed: bool,
+                   age_min: int = 0) -> str:
+    now = dt.datetime.now(dt.UTC)
+    d = models.Document(workspace_name=ws, observer="u", observed="u", session_name=None, content=content,
+                        level="explicit", embedding=emb,
+                        internal_metadata={"message_created_at": (now - dt.timedelta(minutes=age_min)).isoformat()})
+    db.add(d)
+    await db.flush()
+    if processed:
+        await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id == d.id).values(
+            recorded_at=now - dt.timedelta(days=30), valid_from=now - dt.timedelta(days=30)))
+    if age_min:
+        await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id == d.id).values(
+            created_at=now - dt.timedelta(minutes=age_min)))
+    return d.id
+
+
+async def state(db: AsyncSession, ids: list[str]) -> dict[str, tuple[bool, bool, int]]:
+    """id -> (pending, closed, attempts)."""
+    rows = (await db.execute(select(models.Document.id, models.Document.recorded_at, models.Document.valid_to,
+                                    models.Document.internal_metadata).where(models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id.in_(ids)))).all()
+    await db.commit()
+    return {r[0]: (r[1] is None, r[2] is not None, int((r[3] or {}).get(T.ATTEMPTS_KEY) or 0)) for r in rows}
+
+
+async def expire_waits(db: AsyncSession, ws: str) -> None:
+    """Let rows that wait after a failed run be judged again now."""
+    await db.execute(text(
+        "UPDATE documents SET internal_metadata = internal_metadata - 'temporal_not_before' WHERE workspace_name = :w"),
+        {"w": ws})
+    await db.commit()
+
+
+@pytest.fixture(autouse=True)
+def no_attempt_pauses(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(T, "ATTEMPT_PAUSES_SECONDS", (0, 0), raising=False)
+
+
+@pytest.fixture
+def llm(monkeypatch: pytest.MonkeyPatch):
+    """Replace the supersede call; `calls` records each prompt, `behaviour` decides the result."""
+    box: dict[str, Any] = {"calls": 0, "behaviour": lambda: T.SupersedeOutput(closes=[])}
+
+    async def fake(**kw: Any):
+        box["calls"] += 1
+        out = box["behaviour"]()
+        if asyncio.iscoroutine(out):
+            out = await out
+        if isinstance(out, BaseException):
+            raise out
+        return FakeResponse(out)
+
+    monkeypatch.setattr(T, "honcho_llm_call", fake)
+    return box
+
+
+def json_error() -> Exception:
+    from pydantic import ValidationError
+
+    try:
+        T.SupersedeOutput.model_validate_json("{")
+    except ValidationError as e:
+        return e
+    raise AssertionError
+
+
+async def test_take_renew_release_and_expiry(db_session: AsyncSession):
+    ws, o, u = await make_collection(db_session)
+    await db_session.commit()
+    a = await T.take_lease(ws, o, u)
+    assert a and await T.take_lease(ws, o, u) is None  # a concurrent take loses
+    assert await T.renew_lease(ws, o, u, a)
+    await T.release_lease(ws, o, u, a)
+    b = await T.take_lease(ws, o, u)
+    assert b and b != a
+    assert not await T.renew_lease(ws, o, u, a)  # a's lease is gone
+    # An expired lease is taken over, and its old holder can no longer renew it.
+    await db_session.execute(text(
+        "UPDATE collections SET internal_metadata = jsonb_set(internal_metadata, '{temporal_lease,until}', '0') "
+        "WHERE workspace_name = :w"), {"w": ws})
+    await db_session.commit()
+    c = await T.take_lease(ws, o, u)
+    assert c and not await T.renew_lease(ws, o, u, b)
+    await T.release_lease(ws, o, u, c)
+
+
+async def test_lease_renewed_before_the_call(db_session: AsyncSession, llm: dict[str, Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user works at the bakery", unit(0), processed=True)
+    await add_fact(db_session, ws, "user quit the bakery job", unit(0, 0.3), processed=False)
+    await db_session.commit()
+    token = await T.take_lease(ws, o, u)
+    # The lease is about to run out when the run starts (a long read before the call).
+    await db_session.execute(text(
+        "UPDATE collections SET internal_metadata = jsonb_set(internal_metadata, '{temporal_lease,until}', "
+        "to_jsonb(extract(epoch from now()) + 5)) WHERE workspace_name = :w"), {"w": ws})
+    await db_session.commit()
+    seen: dict[str, float] = {}
+
+    async def look():
+        async with T.tracked_db("t", read_only=True) as db:
+            seen["left"] = float(await db.scalar(text(
+                "SELECT (internal_metadata -> 'temporal_lease' ->> 'until')::float - extract(epoch from now()) "
+                "FROM collections WHERE workspace_name = :w"), {"w": ws}))
+        return T.SupersedeOutput(closes=[])
+
+    llm["behaviour"] = look
+    r = await T.apply_temporal(ws, observer=o, observed=u, lease=token)
+    assert llm["calls"] == 1 and r.processed == 1
+    assert seen["left"] > T.LEASE_SECONDS - 30  # renewed right before the call
+    await T.release_lease(ws, o, u, token)
+
+
+async def test_fact_deleted_during_the_call_closes_nothing(db_session: AsyncSession, llm: dict[str, Any]):
+    ws, o, u = await make_collection(db_session)
+    old = await add_fact(db_session, ws, "user lives in York", unit(0), processed=True)
+    new = await add_fact(db_session, ws, "user moved to Leeds", unit(0, 0.3), processed=False)
+    await db_session.commit()
+
+    async def delete_then_close():
+        async with T.tracked_db("t") as db:
+            await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id == new)
+                             .values(deleted_at=dt.datetime.now(dt.UTC)))
+            await db.commit()
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=1, old=[1])])
+
+    llm["behaviour"] = delete_then_close
+    token = await T.take_lease(ws, o, u)
+    r = await T.apply_temporal(ws, observer=o, observed=u, lease=token)
+    await T.release_lease(ws, o, u, token)
+    assert r.closed == 0
+    s = await state(db_session, [old, new])
+    assert s[old] == (False, False, 0)  # still current
+    assert s[new][0]  # the deleted row was not marked done
+
+
+async def test_failures_count_only_judged_rows_and_only_lasting_reasons(
+        db_session: AsyncSession, llm: dict[str, Any], caplog: pytest.LogCaptureFixture):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user drinks coffee daily", unit(0), processed=True)
+    judged = await add_fact(db_session, ws, "user stopped drinking coffee", unit(0, 0.3), processed=False)
+    lonely = await add_fact(db_session, ws, "user has a cat named Mo", unit(5, 0.0, 6), processed=False)
+    await db_session.commit()
+
+    async def run() -> T.TemporalResult:
+        token = await T.take_lease(ws, o, u)
+        try:
+            return await T.apply_temporal(ws, observer=o, observed=u, lease=token)
+        finally:
+            await T.release_lease(ws, o, u, token)
+
+    llm["behaviour"] = lambda: ConnectionError()  # an outage: nothing is used up
+    r = await run()
+    assert r.failed
+    s = await state(db_session, [judged, lonely])
+    assert s[judged] == (True, False, 0)
+    assert s[lonely][0] is False  # no candidate: done although the call failed
+
+    llm["behaviour"] = json_error
+    for n in (1, 2):
+        await run()
+        assert (await state(db_session, [judged]))[judged] == (True, False, n)
+        await expire_waits(db_session, ws)
+    with caplog.at_level(logging.WARNING, logger="src.crud.temporal_facts"):
+        await run()
+    assert (await state(db_session, [judged]))[judged][0] is False  # given up after MAX_ATTEMPTS
+    assert any("WITHOUT a supersede check" in m.getMessage() and judged in m.getMessage() for m in caplog.records)
+
+
+async def test_busy_and_failed_holders_leave_rows_to_the_sweep(db_session: AsyncSession, llm: dict[str, Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user plans a trip to Rome", unit(0), processed=True)
+    rows = [await add_fact(db_session, ws, f"user changed the trip plan {k}", unit(0, 0.2 + k / 100), processed=False,
+                           age_min=10) for k in range(3)]
+    await db_session.commit()
+    # Another worker holds the lease: this one returns busy and leaves its rows.
+    holder = await T.take_lease(ws, o, u)
+    r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
+    assert r.busy and all(v[0] for v in (await state(db_session, rows)).values())
+    await T.release_lease(ws, o, u, holder)
+    # The holder's own run fails (an outage), so it does not look again: rows stay pending...
+    llm["behaviour"] = lambda: ConnectionError()  # an outage
+    r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
+    assert r.failed and all(v[0] for v in (await state(db_session, rows)).values())
+    # ...until the sweep finds the collection with its lease free and runs the step.
+    assert (models.scoped_tenant_id(), ws, o, u) in await T.collections_to_sweep(limit=1000)
+    llm["behaviour"] = lambda: T.SupersedeOutput(closes=[])
+    assert await T.sweep_pending(limit=1000) >= 1
+    assert not any(v[0] for v in (await state(db_session, rows)).values())
+    assert (models.scoped_tenant_id(), ws, o, u) not in await T.collections_to_sweep(limit=1000)
+
+
+async def test_failed_sweeps_back_off_and_a_clean_one_clears_it(db_session: AsyncSession, llm: dict[str, Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user goes to meetings on Monday", unit(0), processed=True)
+    await add_fact(db_session, ws, "user moved meetings to Thursday", unit(0, 0.3), processed=False, age_min=10)
+    await db_session.commit()
+    key = (models.scoped_tenant_id(), ws, o, u)
+
+    async def backoff() -> dict[str, float] | None:
+        async with T.tracked_db("t", read_only=True) as db:
+            return await db.scalar(select(models.Collection.internal_metadata[T.BACKOFF_KEY])
+                                   .where(*T._collection(ws, o, u)))
+
+    async def expire() -> None:
+        await db_session.execute(text(
+            "UPDATE collections SET internal_metadata = jsonb_set(internal_metadata, '{temporal_sweep_backoff,until}', '0') "
+            "WHERE workspace_name = :w"), {"w": ws})
+        await db_session.commit()
+
+    llm["behaviour"] = lambda: ConnectionError()  # an outage
+    await T.sweep_pending(limit=1000)
+    assert (await backoff())["wait"] == T.SWEEP_BACKOFF_FIRST_SECONDS
+    assert key not in await T.collections_to_sweep(limit=1000)  # waiting
+    await expire()
+    await T.sweep_pending(limit=1000)
+    assert (await backoff())["wait"] == 2 * T.SWEEP_BACKOFF_FIRST_SECONDS
+    await expire()
+    llm["behaviour"] = lambda: T.SupersedeOutput(closes=[])
+    await T.sweep_pending(limit=1000)
+    assert await backoff() is None
+    assert key not in await T.collections_to_sweep(limit=1000)  # nothing pending
+
+
+async def run_once(ws: str, o: str, u: str) -> T.TemporalResult:
+    token = await T.take_lease(ws, o, u)
+    try:
+        return await T.apply_temporal(ws, observer=o, observed=u, lease=token)
+    finally:
+        await T.release_lease(ws, o, u, token)
+
+
+async def test_each_attempt_is_capped_and_timeouts_give_up_at_max_timeouts(
+        db_session: AsyncSession, llm: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user drinks tea daily", unit(0), processed=True)
+    judged = await add_fact(db_session, ws, "user stopped drinking tea", unit(0, 0.3), processed=False)
+    await db_session.commit()
+    monkeypatch.setattr(T, "SUPERSEDE_ATTEMPT_TIMEOUT_SECONDS", 0.05)
+
+    async def hang():
+        await asyncio.sleep(5)
+        return T.SupersedeOutput(closes=[])
+
+    llm["behaviour"] = hang
+    for _ in range(1, T.MAX_TIMEOUTS):
+        llm["calls"] = 0
+        t0 = asyncio.get_running_loop().time()
+        r = await run_once(ws, o, u)
+        assert r.failed and llm["calls"] == T.CALL_ATTEMPTS  # each attempt cut off on its own
+        assert asyncio.get_running_loop().time() - t0 < 2
+        assert (await state(db_session, [judged]))[judged] == (True, False, 0)
+        await expire_waits(db_session, ws)
+    with caplog.at_level(logging.WARNING, logger="src.crud.temporal_facts"):
+        await run_once(ws, o, u)
+    assert (await state(db_session, [judged]))[judged][0] is False  # given up after MAX_TIMEOUTS
+    assert any("WITHOUT a supersede check" in m.getMessage() and "(timeout)" in m.getMessage()
+               for m in caplog.records)
+
+
+async def test_a_row_that_failed_does_not_hold_back_newer_rows(
+        db_session: AsyncSession, llm: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user runs on Sundays", unit(0), processed=True)
+    stuck = await add_fact(db_session, ws, "user stopped running", unit(0, 0.3), processed=False, age_min=30)
+    newer = await add_fact(db_session, ws, "user runs on Saturdays now", unit(0, 0.25), processed=False)
+    await db_session.execute(text(
+        "UPDATE documents SET internal_metadata = internal_metadata || jsonb_build_object("
+        "'temporal_attempts', 1, 'temporal_not_before', extract(epoch from now()) + 600) WHERE id = :i"),
+        {"i": stuck})
+    await db_session.commit()
+    monkeypatch.setattr(T, "PENDING_LIMIT", 1)
+    await run_once(ws, o, u)
+    s = await state(db_session, [stuck, newer])
+    assert s[newer][0] is False and s[stuck][0] is True  # the newer row went first
+
+
+@pytest.mark.parametrize(("history_text", "history_age_min"), [
+    ("user lived in Leeds", 60 * 24 * 60),  # said before the old fact: it arrived late
+    ("user lived in Leeds three years ago", 0),  # said now, about a time before the old fact
+])
+async def test_no_self_close_by_a_fact_deleted_during_the_call(
+        db_session: AsyncSession, llm: dict[str, Any], history_text: str, history_age_min: int):
+    ws, o, u = await make_collection(db_session)
+    old = await add_fact(db_session, ws, "user lives in York", unit(0), processed=True)
+    # A run would close it by the old one.
+    new = await add_fact(db_session, ws, history_text, unit(0, 0.3), processed=False, age_min=history_age_min)
+    await db_session.commit()
+
+    async def delete_old_then_close():
+        async with T.tracked_db("t") as db:
+            await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(),
+                                                           models.Document.id == old)
+                             .values(deleted_at=dt.datetime.now(dt.UTC)))
+            await db.commit()
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=1, old=[1])])
+
+    llm["behaviour"] = delete_old_then_close
+    r = await run_once(ws, o, u)
+    assert r.closed == 0
+    s = await state(db_session, [new])
+    assert s[new] == (False, False, 0)  # done, and not closed by the deleted fact
+
+
+async def test_sweep_skips_dead_collections_and_takes_the_oldest_first(db_session: AsyncSession):
+    live_new, o, u = await make_collection(db_session)
+    await add_fact(db_session, live_new, "user swims", unit(0), processed=False, age_min=30)
+    live_old, _, _ = await make_collection(db_session)
+    await add_fact(db_session, live_old, "user cycles", unit(0), processed=False, age_min=300)
+    dead, _, _ = await make_collection(db_session)
+    await add_fact(db_session, dead, "user rows", unit(0), processed=False, age_min=3000)
+    await db_session.execute(update(models.Peer).where(models.Peer.tenant_id == models.scoped_tenant_id(),
+                                                       models.Peer.workspace_name == dead)
+                             .values(deleted_at=dt.datetime.now(dt.UTC)))
+    await db_session.commit()
+    tenant = models.scoped_tenant_id()
+    picked = await T.collections_to_sweep(limit=1000)
+    assert (tenant, dead, o, u) not in picked
+    assert picked.index((tenant, live_old, o, u)) < picked.index((tenant, live_new, o, u))
+
+
+async def test_sweep_lost_lease_is_no_failure_and_a_backoff_error_does_not_end_the_pass(
+        db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+    a, o, u = await make_collection(db_session)
+    await add_fact(db_session, a, "user paints", unit(0), processed=False, age_min=300)
+    b, _, _ = await make_collection(db_session)
+    await add_fact(db_session, b, "user sings", unit(0), processed=False, age_min=200)
+    await db_session.commit()
+    ran: list[str] = []
+    marked: list[tuple[str, bool]] = []
+
+    async def lost(ws: str, *, observer: str, observed: str) -> T.TemporalResult:
+        ran.append(ws)
+        # a: a failed run; b: another worker took the lease over
+        return T.TemporalResult(failed=True, lease_lost=ws == b)
+
+    async def backoff(ws: str, observer: str, observed: str, failed: bool) -> None:
+        marked.append((ws, failed))
+        if ws == a:
+            raise RuntimeError("db error")
+
+    monkeypatch.setattr(T, "apply_temporal_backlog", lost)
+    monkeypatch.setattr(T, "_sweep_backoff", backoff)
+    await T.sweep_pending(limit=1000)
+    assert a in ran and b in ran  # the backoff error on a did not end the pass
+    assert marked == [(a, True)]  # a lost lease (b) neither fails nor clears the backoff
+
+
+@pytest.fixture
+def prompts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[Any], list[Any]]]:
+    """Each run's (judged, old_list), in the prompt's order."""
+    seen: list[tuple[list[Any], list[Any]]] = []
+    real = T.supersede_prompt
+
+    def capture(peer: str, new: list[Any], old: list[Any]) -> str:
+        seen.append((list(new), list(old)))
+        return real(peer, new, old)
+
+    monkeypatch.setattr(T, "supersede_prompt", capture)
+    return seen
+
+
+async def closed_by(db: AsyncSession, row: str) -> str | None:
+    r = (await db.execute(select(models.Document.valid_to, models.Document.superseded_by)
+                          .where(models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id == row))).one()
+    await db.commit()
+    return r[1] if r[0] is not None else None
+
+
+@pytest.mark.parametrize(("history_text", "history_age_min"), [
+    ("user lived in Leeds", 60 * 24 * 60),  # said before the old fact: it arrived late
+    ("user lived in Leeds three years ago", 0),  # said now, about a time before the old fact
+])
+async def test_history_fact_self_closes_by_a_fact_another_new_fact_closed_in_the_same_run(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any], history_text: str, history_age_min: int):
+    ws, o, u = await make_collection(db_session)
+    old = await add_fact(db_session, ws, "user lives in York", unit(0), processed=True)
+    history = await add_fact(db_session, ws, history_text, unit(0, 0.3), processed=False, age_min=history_age_min)
+    moved = await add_fact(db_session, ws, "user moved to Bristol", unit(0, 0.25), processed=False)
+    await db_session.commit()
+
+    def close_old_by_both():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = [i + 1 for i, x in enumerate(olds) if x.id == old]
+        # "moved" first: the old fact is closed (still live) when "history" is applied
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[moved], old=o_at),
+                                         T.SupersedeChoice(new=at[history], old=o_at)])
+
+    llm["behaviour"] = close_old_by_both
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, old) == moved
+    assert await closed_by(db_session, history) == old  # history, though its older fact was closed
+
+
+async def test_more_than_a_batch_pending_and_a_failed_batch_keep_time_order(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user eats breakfast", unit(0), processed=True)
+    await add_fact(db_session, ws, "user lives in York", unit(3, 0.0, 4), processed=True)
+    lives = await add_fact(db_session, ws, "user lives in Hull now", unit(3, 0.05, 4), processed=False, age_min=400)
+    for k in range(T.PENDING_LIMIT - 1):  # the rest of the first batch: all judged, all fail
+        await add_fact(db_session, ws, f"user eats breakfast at {k}", unit(0, 0.1 + k / 1000), processed=False,
+                       age_min=399 - k)
+    for k in range(T.PENDING_LIMIT - 1):  # a second batch of newer rows
+        await add_fact(db_session, ws, f"user eats lunch at {k}", unit(0, 0.2 + k / 1000), processed=False,
+                       age_min=250 - k)
+    moved = await add_fact(db_session, ws, "user moved to Leeds", unit(3, 0.1, 4), processed=False, age_min=100)
+    await db_session.commit()
+
+    llm["behaviour"] = json_error
+    r = await run_once(ws, o, u)
+    assert r.failed
+
+    def close_lives_by_moved():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = [i + 1 for i, x in enumerate(olds) if x.id == lives]
+        if moved not in at or not o_at:
+            return T.SupersedeOutput(closes=[])
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[moved], old=o_at)])
+
+    llm["behaviour"] = close_lives_by_moved
+    r = await run_once(ws, o, u)
+    assert not r.failed
+    # The failed row waits, but stays a candidate for the newer batch: it is closed by "moved".
+    assert await closed_by(db_session, lives) == moved
+    assert (await state(db_session, [lives]))[lives][0]  # still pending: judged again after the wait
+
+
+async def test_run_slots_cap_passes_across_workers(
+        db_session: AsyncSession, llm: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings.TEMPORAL, "MAX_CONCURRENT_RUNS", 1)
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user swims on Monday", unit(0), processed=True)
+    row = await add_fact(db_session, ws, "user swims on Friday now", unit(0, 0.3), processed=False)
+    await db_session.commit()
+    other = "another-workers-pass"
+    assert await T.take_slot(other) is not None  # another worker's pass holds the only slot
+    r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
+    assert r.no_slot and not r.failed and llm["calls"] == 0
+    assert (await state(db_session, [row]))[row][0]  # left pending
+    assert await T.take_slot("third") is None
+    await T.release_slot(other)
+    r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
+    assert not r.no_slot and r.processed == 1
+    assert not (await state(db_session, [row]))[row][0]
+    # The pass gave its slot back, and an abandoned slot expires.
+    assert await T.take_slot("fourth") is not None
+    await T.release_slot("fourth")
+    assert await T.take_slot("fifth") is not None
+    await db_session.execute(text("UPDATE temporal_run_slots SET until = 0 WHERE token = 'fifth'"))
+    await db_session.commit()
+    assert await T.take_slot("sixth") is not None  # fifth was abandoned: its slot expired
+    await T.release_slot("sixth")
+
+
+async def test_late_judged_row_does_not_close_a_newer_fact_and_a_closed_one_is_not_judged(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user lives in York", unit(3, 0.0, 4), processed=True)
+    lives = await add_fact(db_session, ws, "user lives in Hull now", unit(3, 0.05, 4), processed=False, age_min=400)
+    await db_session.commit()
+    llm["behaviour"] = json_error
+    assert (await run_once(ws, o, u)).failed  # "lives" waits
+    # Meanwhile a newer fact is learned and processed: it is current.
+    moved = await add_fact(db_session, ws, "user moved to Leeds", unit(3, 0.1, 4), processed=False, age_min=100)
+    await db_session.commit()
+
+    def close_every_old():
+        judged, olds = prompts[-1]
+        assert not any(p.waiting for p in judged)  # waiting rows are never judged
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=i + 1, old=list(range(1, len(olds) + 1)))
+                                         for i in range(len(judged))])
+
+    llm["behaviour"] = close_every_old
+    await run_once(ws, o, u)  # "moved" is judged, "lives" is only its candidate
+    assert await closed_by(db_session, lives) == moved
+    await expire_waits(db_session, ws)
+    calls = llm["calls"]
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, moved) is None  # the late row never closes the newer fact
+    assert not (await state(db_session, [lives]))[lives][0]  # done
+    assert llm["calls"] == calls  # closed already: marked done without a call
+
+
+async def test_two_passes_take_slots_at_once_on_an_empty_table(
+        db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings.TEMPORAL, "MAX_CONCURRENT_RUNS", 2)
+    await db_session.execute(text("DELETE FROM temporal_run_slots"))
+    await db_session.commit()
+    got = await asyncio.gather(T.take_slot("one"), T.take_slot("two"), T.take_slot("three"))
+    assert sorted(g for g in got if g is not None) == [0, 1] and got.count(None) == 1
+    for t in ("one", "two", "three"):
+        await T.release_slot(t)
+
+
+async def set_said(db: AsyncSession, row: str, said: dt.datetime, *, processed: bool) -> None:
+    """Give a row an exact said time (recorded_at for a processed row, its cited time if pending)."""
+    meta = {"message_created_at": said.isoformat()}
+    values: dict[str, Any] = {"internal_metadata": meta, "created_at": said}
+    if processed:
+        values.update(recorded_at=said, valid_from=said)
+    await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(),
+                                                   models.Document.id == row).values(**values))
+    await db.commit()
+
+
+async def test_a_late_judged_row_is_closed_by_a_newer_candidate_never_the_reverse(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user lives in York", unit(3, 0.0, 4), processed=True)
+    # Starts after the newer fact's start (no history case), so only the said-time rule decides.
+    lives = await add_fact(db_session, ws, "user lives in Hull from next month", unit(3, 0.05, 4), processed=False,
+                           age_min=400)
+    await db_session.commit()
+    llm["behaviour"] = json_error
+    assert (await run_once(ws, o, u)).failed  # "lives" waits
+    moved = await add_fact(db_session, ws, "user moved to Leeds", unit(3, 0.1, 4), processed=False, age_min=100)
+    await db_session.commit()
+    llm["behaviour"] = lambda: T.SupersedeOutput(closes=[])
+    await run_once(ws, o, u)  # "moved" is processed and closes nothing
+    await expire_waits(db_session, ws)
+
+    def lives_closes_moved():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = [i + 1 for i, x in enumerate(olds) if x.id == moved]
+        if lives not in at or not o_at:
+            return T.SupersedeOutput(closes=[])
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[lives], old=o_at)])
+
+    llm["behaviour"] = lives_closes_moved
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, moved) is None  # the newer fact stays current
+    assert await closed_by(db_session, lives) == moved  # the late row is the one closed
+
+
+async def test_a_candidate_said_at_the_same_time_is_closed_as_usual(db_session: AsyncSession, llm: dict[str, Any]):
+    ws, o, u = await make_collection(db_session)
+    t = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+    old = await add_fact(db_session, ws, "user works at the bakery", unit(0), processed=True)
+    new = await add_fact(db_session, ws, "user quit the bakery", unit(0, 0.3), processed=False)
+    await set_said(db_session, old, t, processed=True)
+    await set_said(db_session, new, t, processed=False)
+    llm["behaviour"] = lambda: T.SupersedeOutput(closes=[T.SupersedeChoice(new=1, old=[1])])
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, old) == new
+    assert await closed_by(db_session, new) is None
+
+
+async def test_a_multi_run_pass_gives_its_slot_back_between_runs(
+        db_session: AsyncSession, llm: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings.TEMPORAL, "MAX_CONCURRENT_RUNS", 1)
+    monkeypatch.setattr(T, "PENDING_LIMIT", 1)
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user swims on Monday", unit(0), processed=True)
+    for k in range(3):
+        await add_fact(db_session, ws, f"user swims on day {k}", unit(0, 0.2 + k / 100), processed=False,
+                       age_min=30 - k)
+    await db_session.commit()
+    seen: list[str] = []
+    take, release = T.take_slot, T.release_slot
+
+    async def spy_take(token: str):
+        seen.append("take")
+        return await take(token)
+
+    async def spy_release(token: str):
+        seen.append("release")
+        await release(token)
+
+    monkeypatch.setattr(T, "take_slot", spy_take)
+    monkeypatch.setattr(T, "release_slot", spy_release)
+    r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
+    assert r.processed == 3
+    assert seen[:6] == ["take", "release"] * 3  # one slot per run, given back after each
