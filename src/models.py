@@ -871,6 +871,20 @@ class Document(Base, TenantPartitioned):
         Integer, nullable=False, default=0, server_default=text("0")
     )
 
+    # Temporal layer (our fork). Event time: when the fact became true and, once a later fact
+    # contradicts it, when it stopped. recorded_at: when the peer said it (the cited message's
+    # time). superseded_by: the fact that closed it. valid_to IS NULL means the fact is current.
+    valid_from: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    valid_to: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    recorded_at: Mapped[datetime.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    superseded_by: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+
     collection = relationship("Collection", back_populates="documents")
 
     # selectin (not lazy) is required: async lazy-loads raise MissingGreenlet.
@@ -1049,6 +1063,23 @@ class Document(Base, TenantPartitioned):
             postgresql_ops={
                 "embedding": "vector_cosine_ops"
             },  # Cosine distance operator
+        ),
+        # Keyword search over conclusions (our fork): BM25-style full text and trigram fuzzy
+        # matching, so rare words and misspelt names still hit.
+        Index(
+            "ix_documents_tenant_content_fts",
+            "tenant_id",
+            "workspace_name",
+            text("to_tsvector('english', content)"),
+            postgresql_using="gin",
+        ),
+        Index(
+            "ix_documents_tenant_content_trgm",
+            "tenant_id",
+            "workspace_name",
+            "content",
+            postgresql_using="gin",
+            postgresql_ops={"content": "gin_trgm_ops"},
         ),
         # This index holds only the pending rows, in the order of the reconciler
         # claim (last_sync_at NULLS FIRST). Thus the LIMIT of the claim stops early.

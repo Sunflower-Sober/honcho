@@ -1373,6 +1373,23 @@ class GraphSettings(HonchoSettings):
     MAX_CONCLUSIONS: Annotated[int, Field(gt=0)] = 150_000
 
 
+class TemporalSettings(HonchoSettings):
+    """sam-temporal fork: fact validity intervals, supersede, and hybrid recall."""
+
+    model_config = SettingsConfigDict(env_prefix="TEMPORAL_", extra="ignore")  # pyright: ignore
+
+    # Close facts that a newer fact contradicts (one LLM call per deriver batch that
+    # has candidates). Off: facts still get recorded_at and valid_from.
+    SUPERSEDE_ENABLED: bool = True
+    # Peer context with a search_query uses hybrid retrieval (vector + BM25 + trigram,
+    # fused) and the temporal rendering. A request can still pick with ?retrieval=.
+    DEFAULT_RETRIEVAL: Literal["upstream", "hybrid"] = "upstream"
+    # Messages the client already shows (its recent window): left out of message search.
+    SKIP_RECENT_MESSAGES: Annotated[int, Field(ge=0)] = 15
+    # Without max_tokens on the request, at most this many tokens of memories.
+    DEFAULT_MAX_TOKENS: Annotated[int, Field(gt=0)] = 1500
+
+
 class MetricsSettings(HonchoSettings):
     model_config = SettingsConfigDict(env_prefix="METRICS_", extra="ignore")  # pyright: ignore
     ENABLED: bool = False
@@ -1805,6 +1822,7 @@ class AppSettings(HonchoSettings):
     DREAM: DreamSettings = Field(default_factory=DreamSettings)
     VECTOR_STORE: VectorStoreSettings = Field(default_factory=VectorStoreSettings)
     TRACE_VIEWER: TraceViewerSettings = Field(default_factory=TraceViewerSettings)
+    TEMPORAL: TemporalSettings = Field(default_factory=TemporalSettings)
 
     @field_validator("LOG_LEVEL")
     def validate_log_level(cls, v: str) -> str:

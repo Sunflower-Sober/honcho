@@ -1,0 +1,18 @@
+# Findings in upstream plastic-labs/honcho history before our fork (test fixtures, public docs keys).
+# Each was reviewed as upstream content, not ours, 2026-12-03. New findings still fail the scan.
+0b9ae0017009af27e662356407d8ed9c565cbb4c:docs/posthog-consent.js:generic-api-key:4
+179ee31b2507aa9075b816fdfee38c4c842b15f5:docs/mint.json:generic-api-key:174
+261357ef2059c111f9a4e868df2ce8342f418883:tests/deriver/test_deriver_processing.py:generic-api-key:137
+261357ef2059c111f9a4e868df2ce8342f418883:tests/llm/test_backends/test_openai.py:generic-api-key:1420
+326ea249554aca559f37d79fe77c2cf1aa62952d:docs/docs.json:generic-api-key:356
+341024754a75f57c65759bdf7c54a4b44af667d2:tests/property/test_api_auth.py:generic-api-key:48
+341024754a75f57c65759bdf7c54a4b44af667d2:tests/property/test_api_auth.py:generic-api-key:49
+3922af856d78ec41133916deec4d821fa9c5a92e:kilo-honcho/tests/tool-capture.test.js:curl-auth-user:26
+7c12878b73434ab48646401544a70f3369321945:honcho-cli/tests/test_install.py:generic-api-key:15
+b5f24a6ac55cb500f3c3e803feed338c795e07f7:tests/telemetry/test_events.py:generic-api-key:305
+c73f6a0b7a28d571d07af8a4804e0e799ad5e833:tests/unified/test_cases/peer_isolation_test.json:generic-api-key:37
+dce96889bc9ca426dfd1f6e57ef1126e54b36169:sdks/typescript/__tests__/errors.test.ts:generic-api-key:307
+ed1704265e609364da6bf291bb3369bc9654f8dc:hermes-plugin-honcho/tests/test_honcho_client_config.py:generic-api-key:21
+ed1704265e609364da6bf291bb3369bc9654f8dc:hermes-plugin-honcho/tests/test_honcho_client_config.py:generic-api-key:27
+ed1704265e609364da6bf291bb3369bc9654f8dc:hermes-plugin-honcho/tests/test_honcho_client_config.py:generic-api-key:34
+ed1704265e609364da6bf291bb3369bc9654f8dc:hermes-plugin-honcho/tests/test_honcho_client_config.py:generic-api-key:40

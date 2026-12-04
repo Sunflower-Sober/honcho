@@ -8,6 +8,23 @@
 
 ---
 
+> **This is a fork of [Honcho](https://github.com/plastic-labs/honcho) by Plastic Labs**, kept by
+> Sunflower Sober. It is licensed under the same AGPL-3.0 licence as upstream (see `LICENSE`).
+>
+> Changes from upstream Honcho 3.8.0:
+>
+> - **Dated facts.** Conclusions carry `valid_from`, `valid_to`, `recorded_at` and `superseded_by`.
+>   When the deriver writes a new fact that contradicts an older one, it closes the older one, so
+>   recall shows what is true now (`src/crud/temporal_facts.py`, `src/utils/temporal.py`).
+> - **Hybrid recall.** The peer context call fuses vector search with keyword (BM25) and fuzzy
+>   (trigram) matches, so names, numbers and rare words are found even when embeddings miss them
+>   (`src/crud/hybrid_context.py`, `src/utils/keyword.py`, a migration for the indexes).
+> - **`POST /peers/{peer}/context`.** The same call as `GET`, with the fields in a JSON body, so the
+>   user's message never appears in a URL or an access log. The uvicorn access log is off.
+> - **`sam/`.** A Docker Compose stack and `config.toml` for running and testing the fork locally,
+>   with the dream schedule stated explicitly. `tests_sam/` holds the fork's own tests.
+
+
 ![Static Badge](https://img.shields.io/badge/Server-3.8.0-blue)
 [![PyPI version](https://img.shields.io/pypi/v/honcho-ai.svg)](https://pypi.org/project/honcho-ai/)
 [![NPM version](https://img.shields.io/npm/v/@honcho-ai/sdk.svg)](https://npmjs.org/package/@honcho-ai/sdk)

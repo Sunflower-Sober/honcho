@@ -1,0 +1,82 @@
+# Local stack for the fork: compose project `honcho-fork`, ports 8920-8929.
+#
+#   docker-compose -p honcho-fork -f sam/compose.yml up -d
+#   docker-compose -p honcho-fork -f sam/compose.yml down
+#
+# The API and deriver run upstream's v3.8.0 image with this fork's src/ and migrations/ mounted over
+# it: the fork adds no dependency, so the image needs no rebuild. Production builds the Dockerfile
+# instead. Postgres 17 with pgvector, as on Cloud SQL; migrations create vector, pg_trgm and
+# btree_gin. HONCHO_FORK_ENV_FILE holds LLM_OPENAI_API_KEY (never put it on argv).
+
+x-honcho: &honcho
+  image: ghcr.io/plastic-labs/honcho@sha256:1d7c4ed6122ab5f896bf5b4b7147388aeab8ca9ab10adad5ddd6c5c0489f9937
+  env_file:
+    - path: ${HONCHO_FORK_ENV_FILE:?set HONCHO_FORK_ENV_FILE}
+  environment:
+    - DB_CONNECTION_URI=postgresql+psycopg://postgres:postgres@database:5432/postgres
+    - CACHE_URL=redis://redis:6379/0?suppress=true
+    - CACHE_ENABLED=true
+    - AUTH_USE_AUTH=false
+    - VECTOR_STORE_TYPE=pgvector
+    - LOG_LEVEL=INFO
+    - PERFORMANCE_LOG_FORMAT=compact
+    - METRICS_ENABLED=true  # Prometheus token counters
+    - TEMPORAL_DEFAULT_RETRIEVAL=hybrid
+    # 1000 (the maximum) keeps the scheduler from dreaming on short local tests.
+    - DREAM_DOCUMENT_THRESHOLD=1000
+  volumes:
+    - ../src:/app/src:ro
+    - ../migrations:/app/migrations:ro
+    - ./config.toml:/app/config.toml:ro
+  restart: on-failure
+  mem_limit: 1g
+
+services:
+  database:
+    image: pgvector/pgvector:pg17
+    mem_limit: 1g
+    command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=64MB"]
+    environment:
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_HOST_AUTH_METHOD=trust
+    ports:
+      - "127.0.0.1:8921:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 3s
+      retries: 30
+
+  redis:
+    image: redis:8.2
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 30
+
+  api:
+    <<: *honcho
+    entrypoint: ["sh", "-c", "/app/.venv/bin/python scripts/provision_db.py && exec /app/.venv/bin/fastapi run --host 0.0.0.0 src/main.py"]
+    ports:
+      - "127.0.0.1:8920:8000"
+    cpus: 1.0  # one CPU
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2).read()"]
+      interval: 5s
+      retries: 120
+    depends_on:
+      database: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  deriver:
+    <<: *honcho
+    entrypoint: ["/app/.venv/bin/python", "-m", "src.deriver"]
+    depends_on:
+      api: {condition: service_healthy}
+      database: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+volumes:
+  pgdata:

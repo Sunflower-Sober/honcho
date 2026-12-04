@@ -31,6 +31,7 @@ class CallPurpose(str, Enum):
     """
 
     DERIVER_REPRESENTATION = "deriver.representation"
+    DERIVER_SUPERSEDE = "deriver.supersede"  # sam-temporal fork
     DIALECTIC_ANSWER = "dialectic.answer"
     DREAM_DEDUCTION = "dream.deduction"
     DREAM_INDUCTION = "dream.induction"

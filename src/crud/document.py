@@ -826,6 +826,10 @@ async def create_documents(
                 models.Document.observer == observer,
                 models.Document.observed == observed,
                 models.Document.deleted_at.is_(None),
+                # sam-temporal: a closed (superseded) fact is history, not a match.
+                # "Moved back to Leeds" must make a new current fact, not reinforce
+                # the closed one.
+                models.Document.valid_to.is_(None),
                 normalized_content_sql.in_(batch_normalized),
             )
         )
@@ -1844,6 +1848,7 @@ async def _pgvector_dup_candidates(
             .where(models.Document.observed == observed)
             .where(models.Document.embedding.isnot(None))
             .where(models.Document.deleted_at.is_(None))
+            .where(models.Document.valid_to.is_(None))  # sam-temporal: current only
             .where(distance <= _SEMANTIC_DUP_MAX_DISTANCE)
         )
         leg = apply_filter(leg, models.Document, filters)

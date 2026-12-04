@@ -1,17 +1,20 @@
 """FastAPI routes for peer resources and peer-scoped operations."""
 
+import datetime
 import logging
 from contextlib import suppress
+from typing import Literal
 from time import perf_counter
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
 from fastapi_pagination.bases import AbstractParams
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, schemas
 from src.config import settings
+from src.crud.hybrid_context import hybrid_peer_context
 from src.crud.message import get_peer_session_names
 from src.crud.session import is_peer_in_session
 from src.dependencies import db, read_db, tracked_db
@@ -666,6 +669,138 @@ async def set_peer_card(
     return schemas.PeerCardResponse(peer_card=peer_card_data.peer_card)
 
 
+class PeerContextOptions(BaseModel):
+    """sam-temporal: the peer context options as a JSON body. POST /peers/{peer_id}/context takes
+    them in the body so the user's message (`search_query`) never appears in a URL, where
+    request logs would record it. GET keeps the same options as query parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str | None = None
+    search_query: str | None = None
+    search_top_k: int | None = Field(None, ge=1, le=100)
+    search_max_distance: float | None = Field(None, ge=0.0, le=1.0)
+    include_most_frequent: bool = True
+    max_conclusions: int | None = Field(None, ge=1, le=100)
+    retrieval: Literal["upstream", "hybrid"] | None = None
+    reference_time: datetime.datetime | None = None
+    max_tokens: int | None = Field(None, ge=1, le=20000)
+    skip_recent_messages: int | None = Field(None, ge=0, le=200)
+
+
+async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions") -> schemas.PeerContext:
+    """The one code path of GET and POST /peers/{peer_id}/context."""
+    # Scope peers may not appear on the generic peer-context surface: no
+    # representation is formed of a scope, and scoped reads go through the
+    # `scope` option on chat/representation/session-context instead. Flag-based
+    # rather than prefix-based, so a legacy peer merely occupying the reserved
+    # name keeps working; strict on a reserved name that does not exist yet,
+    # since nothing here creates it. Costs no query when no reserved name is
+    # present, and runs before any embedding work.
+    scope_candidates = [
+        n for n in (peer_id, o.target) if n is not None and is_scope_peer_name(n)
+    ]
+    if scope_candidates:
+        async with tracked_db("peers.context.scope_check", read_only=True) as s_db:
+            await crud.reject_scope_observed(
+                s_db,
+                workspace_id,
+                scope_candidates,
+                action="Use the `scope` option on the read routes instead.",
+            )
+
+    # If no target specified, get the peer's own context (self-observation)
+    observed = o.target if o.target is not None else peer_id
+    context_started = perf_counter()
+
+    try:
+        embedding: list[float] | None = None
+        if o.search_query:
+            with (
+                suppress(Exception),
+                embedding_call_purpose(
+                    EmbeddingCallPurpose.SEARCH_MEMORY.value,
+                    workspace_name=workspace_id,
+                    parent_category="api",
+                ),
+            ):
+                # Truncate oversized user queries instead of dropping semantic
+                # search; embed() stays strict so agent queries still fail.
+                o.search_query = embedding_client.truncate_to_token_limit(o.search_query)
+                embedding = await embedding_client.embed(o.search_query)
+
+        mode = o.retrieval or settings.TEMPORAL.DEFAULT_RETRIEVAL
+        representation_text: str | None = None
+        if mode == "hybrid" and o.search_query:
+            representation_text = await hybrid_peer_context(
+                workspace_id,
+                observer=peer_id,
+                observed=observed,
+                query=o.search_query,
+                embedding=embedding,
+                reference_time=o.reference_time,
+                max_tokens=o.max_tokens,
+                skip_recent_messages=o.skip_recent_messages,
+            )
+
+        # Get the working representation
+        representation = None if representation_text is not None else await crud.get_working_representation(
+            workspace_id,
+            observer=peer_id,
+            observed=observed,
+            session_allowlist=None,  # Peer context is global, not session-scoped
+            # Semantic search only with an embedding; otherwise the downstream
+            # fallback re-embeds a query that already failed.
+            include_semantic_query=o.search_query if embedding is not None else None,
+            embedding=embedding,
+            semantic_search_top_k=o.search_top_k,
+            semantic_search_max_distance=o.search_max_distance,
+            include_most_derived=o.include_most_frequent,
+            max_observations=o.max_conclusions
+            if o.max_conclusions is not None
+            else settings.DERIVER.WORKING_REPRESENTATION_MAX_OBSERVATIONS,
+            parent_category="api",
+        )
+
+        async with tracked_db(
+            "peers.get_peer_context.peer_card", read_only=True
+        ) as card_db:
+            peer_card = await crud.get_peer_card(
+                card_db, workspace_id, observer=peer_id, observed=observed
+            )
+
+        response = schemas.PeerContext(
+            peer_id=peer_id,
+            target_id=observed,
+            representation=representation_text
+            if representation is None
+            else representation.format_as_markdown(),
+            peer_card=peer_card,
+        )
+        emit(
+            GetContextEvent(
+                workspace_name=workspace_id,
+                context_scope="peer",
+                peer_name=peer_id,
+                target_name=observed,
+                has_representation=bool(response.representation),
+                has_peer_card=peer_card is not None,
+                search_query_provided=o.search_query is not None,
+                search_top_k=o.search_top_k,
+                search_max_distance=o.search_max_distance,
+                include_most_frequent=o.include_most_frequent,
+                max_conclusions=o.max_conclusions,
+                total_duration_ms=(perf_counter() - context_started) * 1000,
+            )
+        )
+        return response
+    except ValueError as e:
+        logger.warning(f"Failed to get context for peer {peer_id}: {str(e)}")
+        raise ResourceNotFoundException("Peer not found") from e
+
+
+
+
 @router.get(
     "/{peer_id}/context",
     response_model=schemas.PeerContext,
@@ -706,6 +841,26 @@ async def get_peer_context(
         le=100,
         description="Maximum number of conclusions to include in the representation",
     ),
+    retrieval: Literal["upstream", "hybrid"] | None = Query(
+        None,
+        description="sam-temporal: 'hybrid' fuses vector, BM25 and fuzzy search over conclusions and the peer's past messages and renders them with their validity. Default: TEMPORAL_DEFAULT_RETRIEVAL.",
+    ),
+    reference_time: datetime.datetime | None = Query(
+        None,
+        description="sam-temporal: 'now' for ages and for which facts exist yet. Default: the peer's newest message.",
+    ),
+    max_tokens: int | None = Query(
+        None,
+        ge=1,
+        le=20000,
+        description="sam-temporal: token budget of the hybrid representation (chars/4).",
+    ),
+    skip_recent_messages: int | None = Query(
+        None,
+        ge=0,
+        le=200,
+        description="sam-temporal: newest messages the client already shows, left out of message search.",
+    ),
 ):
     """
     Get context for a peer, including their representation and peer card.
@@ -718,97 +873,41 @@ async def get_peer_context(
     This is useful for getting all the context needed about a peer without
     making multiple API calls.
     """
-    # Scope peers may not appear on the generic peer-context surface: no
-    # representation is formed of a scope, and scoped reads go through the
-    # `scope` option on chat/representation/session-context instead. Flag-based
-    # rather than prefix-based, so a legacy peer merely occupying the reserved
-    # name keeps working; strict on a reserved name that does not exist yet,
-    # since nothing here creates it. Costs no query when no reserved name is
-    # present, and runs before any embedding work.
-    scope_candidates = [
-        n for n in (peer_id, target) if n is not None and is_scope_peer_name(n)
-    ]
-    if scope_candidates:
-        async with tracked_db("peers.context.scope_check", read_only=True) as s_db:
-            await crud.reject_scope_observed(
-                s_db,
-                workspace_id,
-                scope_candidates,
-                action="Use the `scope` option on the read routes instead.",
-            )
+    return await _peer_context(
+        workspace_id,
+        peer_id,
+        PeerContextOptions(
+            target=target,
+            search_query=search_query,
+            search_top_k=search_top_k,
+            search_max_distance=search_max_distance,
+            include_most_frequent=include_most_frequent,
+            max_conclusions=max_conclusions,
+            retrieval=retrieval,
+            reference_time=reference_time,
+            max_tokens=max_tokens,
+            skip_recent_messages=skip_recent_messages,
+        ),
+    )
 
-    # If no target specified, get the peer's own context (self-observation)
-    observed = target if target is not None else peer_id
-    context_started = perf_counter()
 
-    try:
-        embedding: list[float] | None = None
-        if search_query:
-            with (
-                suppress(Exception),
-                embedding_call_purpose(
-                    EmbeddingCallPurpose.SEARCH_MEMORY.value,
-                    workspace_name=workspace_id,
-                    parent_category="api",
-                ),
-            ):
-                # Truncate oversized user queries instead of dropping semantic
-                # search; embed() stays strict so agent queries still fail.
-                search_query = embedding_client.truncate_to_token_limit(search_query)
-                embedding = await embedding_client.embed(search_query)
-
-        # Get the working representation
-        representation = await crud.get_working_representation(
-            workspace_id,
-            observer=peer_id,
-            observed=observed,
-            session_allowlist=None,  # Peer context is global, not session-scoped
-            # Semantic search only with an embedding; otherwise the downstream
-            # fallback re-embeds a query that already failed.
-            include_semantic_query=search_query if embedding is not None else None,
-            embedding=embedding,
-            semantic_search_top_k=search_top_k,
-            semantic_search_max_distance=search_max_distance,
-            include_most_derived=include_most_frequent,
-            max_observations=max_conclusions
-            if max_conclusions is not None
-            else settings.DERIVER.WORKING_REPRESENTATION_MAX_OBSERVATIONS,
-            parent_category="api",
-        )
-
-        async with tracked_db(
-            "peers.get_peer_context.peer_card", read_only=True
-        ) as card_db:
-            peer_card = await crud.get_peer_card(
-                card_db, workspace_id, observer=peer_id, observed=observed
-            )
-
-        response = schemas.PeerContext(
-            peer_id=peer_id,
-            target_id=observed,
-            representation=representation.format_as_markdown(),
-            peer_card=peer_card,
-        )
-        emit(
-            GetContextEvent(
-                workspace_name=workspace_id,
-                context_scope="peer",
-                peer_name=peer_id,
-                target_name=observed,
-                has_representation=bool(response.representation),
-                has_peer_card=peer_card is not None,
-                search_query_provided=search_query is not None,
-                search_top_k=search_top_k,
-                search_max_distance=search_max_distance,
-                include_most_frequent=include_most_frequent,
-                max_conclusions=max_conclusions,
-                total_duration_ms=(perf_counter() - context_started) * 1000,
-            )
-        )
-        return response
-    except ValueError as e:
-        logger.warning(f"Failed to get context for peer {peer_id}: {str(e)}")
-        raise ResourceNotFoundException("Peer not found") from e
+@router.post(
+    "/{peer_id}/context",
+    response_model=schemas.PeerContext,
+    dependencies=[
+        Depends(require_auth(workspace_name="workspace_id", peer_name="peer_id"))
+    ],
+)
+async def post_peer_context(
+    workspace_id: str = Path(...),
+    peer_id: str = Path(..., description="ID of the observer peer"),
+    options: PeerContextOptions = Body(default_factory=PeerContextOptions),
+):
+    """
+    sam-temporal: GET /peers/{peer_id}/context with its options in a JSON body, so the
+    search query is never part of a logged URL. Same results as GET.
+    """
+    return await _peer_context(workspace_id, peer_id, options)
 
 
 @router.post(

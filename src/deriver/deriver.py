@@ -7,6 +7,7 @@ from nanoid import generate as generate_nanoid
 from src import crud
 from src.config import ConfiguredModelSettings, settings
 from src.crud.representation import RepresentationManager
+from src.crud.temporal_facts import apply_temporal_backlog, more_work_pending
 from src.dependencies import tracked_db
 from src.exceptions import EmptyRepresentationError, RepresentationSaveError
 from src.llm import HonchoLLMCallResponse, honcho_llm_call
@@ -292,6 +293,45 @@ async def process_representation_tasks_batch(
                     "Failed to save representation for observer %s", observer
                 )
                 save_errors.append((observer, e))
+
+    # sam-temporal: date the new conclusions and close the ones they contradict, once per
+    # backlog: while more work for this peer waits in the queue, the batch that leaves
+    # nothing waiting does it (crud/temporal_facts.py). A failure leaves them pending
+    # (recorded_at NULL); the next batch retries them.
+    defer = False
+    if successful_observer_count:
+        try:
+            defer = await more_work_pending(
+                latest_message.workspace_name,
+                observed=observed,
+                session_name=latest_message.session_name,
+                queue_item_ids=queue_item_ids,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("temporal backlog check failed; running the temporal step now")
+    if successful_observer_count and not defer:
+        for observer in observers:
+            try:
+                temporal_result = await apply_temporal_backlog(
+                    latest_message.workspace_name, observer=observer, observed=observed
+                )
+                if temporal_result.llm_calls:
+                    # Own PERFORMANCE line so the supersede call counts in ingest cost.
+                    log_performance_metrics(
+                        "temporal_supersede",
+                        f"{latest_message.id}_{observer}_{observed}",
+                        [
+                            ("input_tokens", temporal_result.input_tokens, "tokens"),
+                            ("output_tokens", temporal_result.output_tokens, "tokens"),
+                            ("closed", temporal_result.closed, "count"),
+                        ],
+                    )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "temporal step failed for %s/%s; conclusions stay pending",
+                    observer,
+                    observed,
+                )
 
     # Log metrics
     overall_duration = (time.perf_counter() - overall_start) * 1000

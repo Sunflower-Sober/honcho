@@ -104,13 +104,17 @@ logger = logging.getLogger(__name__)
 logging.getLogger("cashews.backends.redis.client").setLevel(logging.CRITICAL)
 
 
-class MetricsAccessFilter(logging.Filter):
+class NoAccessLog(logging.Filter):
+    """sam-temporal: no uvicorn access log at all. Its line holds the full URL, query string
+    included (a GET /peers/{id}/context carries the user's message in `search_query`), and
+    Cloud Run sends stdout to every log sink. Request metrics come from Prometheus and the
+    telemetry events instead."""
+
     def filter(self, record: logging.LogRecord) -> bool:
-        msg = record.getMessage()
-        return "GET /metrics" not in msg
+        return False
 
 
-logging.getLogger("uvicorn.access").addFilter(MetricsAccessFilter())
+logging.getLogger("uvicorn.access").addFilter(NoAccessLog())
 
 
 # Sentry Setup
