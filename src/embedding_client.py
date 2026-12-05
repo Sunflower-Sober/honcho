@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 import tiktoken
 from nanoid import generate as generate_nanoid
 
+from . import request_log
 from .config import (
     EmbeddingEncodingFormat,
     EmbeddingModelConfig,
@@ -775,7 +776,8 @@ class EmbeddingClient:
 
     async def embed(self, query: str) -> list[float]:
         """Embed a single query string."""
-        return await self._get_client().embed(query)
+        async with request_log.timed_embed():
+            return await self._get_client().embed(query)
 
     async def simple_batch_embed(
         self,
@@ -784,9 +786,10 @@ class EmbeddingClient:
         on_oversize: Literal["raise", "truncate"] = "raise",
     ) -> list[list[float]]:
         """Batch embed a list of text strings (each must fit token limit)."""
-        return await self._get_client().simple_batch_embed(
-            texts, on_oversize=on_oversize
-        )
+        async with request_log.timed_embed():
+            return await self._get_client().simple_batch_embed(
+                texts, on_oversize=on_oversize
+            )
 
     def prepare_chunks(self, id_resource_dict: dict[str, str]) -> dict[str, list[str]]:
         """Chunk texts using the same rules as `batch_embed` (no network)."""
@@ -800,7 +803,8 @@ class EmbeddingClient:
         self, id_resource_dict: dict[str, str]
     ) -> dict[str, list[list[float]]]:
         """Embed multiple texts, chunking long ones and batching API calls."""
-        return await self._get_client().batch_embed(id_resource_dict)
+        async with request_log.timed_embed():
+            return await self._get_client().batch_embed(id_resource_dict)
 
     @property
     def provider(self) -> str:

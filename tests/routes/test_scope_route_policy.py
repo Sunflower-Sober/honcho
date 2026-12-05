@@ -291,6 +291,14 @@ def _b_peer_context_target(c: TestClient, ws: str, _s: str, p: str):
     return c.get(f"/v3/workspaces/{ws}/peers/{_OTHER}/context?target={p}")
 
 
+def _b_peer_context_post_observer(c: TestClient, ws: str, _s: str, p: str):
+    return c.post(f"/v3/workspaces/{ws}/peers/{p}/context", json={})
+
+
+def _b_peer_context_post_target(c: TestClient, ws: str, _s: str, p: str):
+    return c.post(f"/v3/workspaces/{ws}/peers/{_OTHER}/context", json={"target": p})
+
+
 def _b_context_perspective(c: TestClient, ws: str, s: str, p: str):
     query = f"?peer_perspective={p}&peer_target={_OTHER}"
     return c.get(f"/v3/workspaces/{ws}/sessions/{s}/context{query}")
@@ -683,6 +691,23 @@ POLICY: tuple[Case, ...] = (
         True,
         refuse_missing=True,
         build=_b_peer_context_target,
+    ),
+    # The same read with its options in the body (sam-temporal), same code path.
+    Case(
+        "POST",
+        f"{_W}/peers/{{peer_id}}/context",
+        "peer_id",
+        True,
+        refuse_missing=True,
+        build=_b_peer_context_post_observer,
+    ),
+    Case(
+        "POST",
+        f"{_W}/peers/{{peer_id}}/context",
+        "target",
+        True,
+        refuse_missing=True,
+        build=_b_peer_context_post_target,
     ),
     Case(
         "GET",

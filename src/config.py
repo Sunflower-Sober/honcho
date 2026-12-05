@@ -1387,6 +1387,9 @@ class TemporalSettings(HonchoSettings):
     # Close facts that a newer fact contradicts (one LLM call per deriver batch that
     # has candidates). Off: facts still get recorded_at and valid_from.
     SUPERSEDE_ENABLED: bool = True
+    # An OLD fact that reports a one-time event (a relapse, a move, a meeting that took place) is
+    # never closed; it stays true as history.
+    KEEP_EVENTS: bool = True
     # Peer context with a search_query uses hybrid retrieval (vector + BM25 + trigram,
     # fused) and the temporal rendering. A request can still pick with ?retrieval=.
     DEFAULT_RETRIEVAL: Literal["upstream", "hybrid"] = "upstream"
@@ -1403,6 +1406,10 @@ class TemporalSettings(HonchoSettings):
     # call), then given back. A pass that finds every slot taken leaves its rows pending for
     # the sweep (SWEEP_INTERVAL_SECONDS).
     MAX_CONCURRENT_RUNS: Annotated[int, Field(ge=0, le=1000)] = 2
+    # Bench only (synthetic data): append one JSON line per supersede run (its new and old facts
+    # with text, the closes) and per pass that found the lease busy or no slot, to this file.
+    # Never set in production: the lines hold fact text.
+    DEBUG_LOG: str | None = None
 
 
 class MetricsSettings(HonchoSettings):

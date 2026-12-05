@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +57,13 @@ RECENT_FACTS = 10
 VECTOR_WEIGHT = 1.0
 KEYWORD_WEIGHT = 0.5
 RECENT_WEIGHT = 0.25
+# BM25 corpus statistics (row count, mean document length in lexemes) per peer corpus. Computing
+# them reads and parses every row of the corpus, while they drift slowly and BM25 only needs them
+# roughly; so they are kept per process for a while. The key leaves out the per-call time bounds:
+# the stats of the whole corpus stand in for the bounded one.
+CORPUS_STATS_TTL_S = 600.0
+CORPUS_STATS_MAX = 20_000
+_corpus_stats: dict[tuple[Any, ...], tuple[float, int, float]] = {}
 # A doc enters the BM25 list only when its score is at least this share of the best one.
 # RRF throws scores away and keeps ranks, so without the cut a doc that shares one common
 # word with the query ranks just behind one that names the same person.
@@ -159,8 +167,10 @@ async def _keyword_ranks(
     where: list[Any],
     lexemes: list[str],
     word_lex: dict[str, str],
+    stats_key: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, float], list[str]]:
-    """(BM25 scores, fuzzy order) of ids for one corpus."""
+    """(BM25 scores, fuzzy order) of ids for one corpus. ``stats_key`` names the corpus
+    for the cached BM25 statistics; None computes them on every call."""
     scores: dict[str, float] = {}
     doc_freq: dict[str, int] = {}
     tsv = func.to_tsvector("english", content_col)
@@ -180,11 +190,14 @@ async def _keyword_ranks(
                 if lx in tf:
                     doc_freq[lx] = doc_freq.get(lx, 0) + 1
         if docs:
-            n, avgdl = (
-                await db.execute(select(func.count(), func.avg(func.length(tsv))).where(*where))
-            ).one()
+            # The corpus holds at least the docs just read; a cached count below that
+            # (the corpus grew inside the TTL) would turn idf negative, so it is
+            # read again, avgdl with it.
+            n, avgdl = await _corpus_stats_for(
+                db, stats_key, tsv, where, at_least=max(len(docs), *doc_freq.values(), 0)
+            )
             scores = kw.bm25_scores(
-                lexemes, docs, corpus_size=int(n or 0), avg_doc_len=float(avgdl or 1.0), doc_freq=doc_freq
+                lexemes, docs, corpus_size=n, avg_doc_len=avgdl, doc_freq=doc_freq
             )
     fuzzy_best: dict[str, float] = {}
     for word in kw.fuzzy_candidates(word_lex, doc_freq):
@@ -201,6 +214,37 @@ async def _keyword_ranks(
             key = str(rid)
             fuzzy_best[key] = max(fuzzy_best.get(key, 0.0), float(s))
     return scores, kw.ranked(fuzzy_best)
+
+
+async def _corpus_stats_for(
+    db: AsyncSession,
+    key: tuple[Any, ...] | None,
+    tsv: Any,
+    where: list[Any],
+    *,
+    at_least: int = 0,
+) -> tuple[int, float]:
+    """(row count, mean lexemes per row) of a corpus, cached per process by ``key``.
+    A cached count below ``at_least`` (rows the caller has just seen) is stale: the
+    corpus grew, so both stats are read again. Within the TTL, avgdl can lag growth
+    that keeps the count above ``at_least``; it only scales BM25's length
+    normalisation, so a lag moves scores a little and never drops a match."""
+    now = time.monotonic()
+    if key is not None:
+        hit = _corpus_stats.get(key)
+        if hit is not None and now - hit[0] < CORPUS_STATS_TTL_S and hit[1] >= at_least:
+            return hit[1], hit[2]
+    n, avgdl = (
+        await db.execute(select(func.count(), func.avg(func.length(tsv))).where(*where))
+    ).one()
+    # Rows deleted between the caller's read and this one can leave the count below
+    # what the caller saw; idf needs n >= every df.
+    n, avgdl = max(int(n or 0), at_least), float(avgdl or 1.0)
+    if key is not None:
+        if len(_corpus_stats) >= CORPUS_STATS_MAX:
+            _corpus_stats.clear()
+        _corpus_stats[key] = (now, n, avgdl)
+    return n, avgdl
 
 
 async def _reference_time(db: AsyncSession, workspace_name: str, observed: str) -> dt.datetime:
@@ -272,7 +316,10 @@ async def _fact_candidates(
             select(D.id).where(*where, D.embedding.isnot(None)).order_by(dist + 0).limit(VECTOR_TOP)
         )
         vector = [str(r[0]) for r in rows.all()]
-    bm25, fuzzy_order = await _keyword_ranks(db, D.id, D.content, where, lexemes, word_lex)
+    bm25, fuzzy_order = await _keyword_ranks(
+        db, D.id, D.content, where, lexemes, word_lex,
+        stats_key=("facts", models.scoped_tenant_id(), workspace_name, observer, observed),
+    )
     rows = await db.execute(select(D.id).where(*where).order_by(said.desc()).limit(RECENT_FACTS))
     return fuse(vector, bm25, fuzzy_order, [str(r[0]) for r in rows.all()])
 
@@ -303,12 +350,25 @@ async def _message_candidates(
         rows = await db.execute(
             select(E.message_id)
             .join(M, (M.tenant_id == E.tenant_id) & (M.public_id == E.message_id))
-            .where(*where, E.embedding.isnot(None))
+            # The embedding side is filtered to the peer too: with only the join
+            # condition, Postgres read every message embedding in the database
+            # (a seq scan, then a hash join), so each recall's cost grew with the
+            # whole table instead of with this person's messages.
+            .where(
+                *where,
+                E.embedding.isnot(None),
+                E.tenant_id == models.scoped_tenant_id(),
+                E.workspace_name == workspace_name,
+                E.peer_name == observed,
+            )
             .order_by(dist + 0)
             .limit(VECTOR_TOP * 2)
         )
         vector = list(dict.fromkeys(str(r[0]) for r in rows.all()))[:VECTOR_TOP]
-    bm25, fuzzy_order = await _keyword_ranks(db, M.public_id, M.content, where, lexemes, word_lex)
+    bm25, fuzzy_order = await _keyword_ranks(
+        db, M.public_id, M.content, where, lexemes, word_lex,
+        stats_key=("messages", models.scoped_tenant_id(), workspace_name, observed),
+    )
     return fuse(vector, bm25, fuzzy_order)
 
 

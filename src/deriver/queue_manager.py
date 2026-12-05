@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from nanoid import generate as generate_nanoid
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
-from sqlalchemy import Text, and_, delete, literal, select, true, update
+from sqlalchemy import Text, and_, delete, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -646,6 +646,14 @@ class QueueManager:
                     self.queue_empty_flag.clear()
                     continue
 
+                # sam-temporal: the supersede sweep runs whether or not a worker is free (it is
+                # a background task under its own run-slot cap). Behind the capacity check it
+                # never ran while every worker was busy, which is when pending rows pile up.
+                try:
+                    self._maybe_temporal_sweep()
+                except Exception:  # noqa: BLE001 - the sweep must never stop polling
+                    logger.exception("temporal sweep could not start")
+
                 # Check if we have capacity before querying. There is work to do
                 # (workers are busy), so keep the base interval for fast pickup
                 # when capacity frees rather than backing off.
@@ -657,7 +665,6 @@ class QueueManager:
                     continue
 
                 try:
-                    self._maybe_temporal_sweep()
                     if settings.DERIVER.SCHEDULER == "deriver":
                         await self._maybe_cleanup_stale_work_units()
                     claimed_work_units = await self.get_and_claim_work_units()
@@ -1095,28 +1102,26 @@ class QueueManager:
         messages_context: list[models.Message] = []
         items_to_process: list[QueueItem] = []
 
-        # region ai
-        # This batch runs on the RLS-bypassing service session, so RLS does not
-        # scope the message reads. The work_unit_key is tenant-namespaced under
-        # MULTI_TENANT; carry that tenant into the message-context queries so a
-        # session/workspace name shared across tenants can't pull another tenant's
-        # messages into the batch. It also goes on every Message.id probe: the PK
-        # is (tenant_id, id), so an id-only lookup can't seek it and reads every
-        # partition's index. Flag off, the key is never prefixed and None adds
-        # no filter, so self-host is unchanged. Flag on, an unfiltered read on
-        # the service session would span every tenant, so an un-prefixed key
-        # raises before any read. process_work_unit fails such a unit before
-        # it gets here; this is the backstop for any other caller.
-        # endregion
+        # region ai This batch runs on the RLS-bypassing service session, so RLS does not scope the
+        # message reads. The work_unit_key is tenant-namespaced under MULTI_TENANT; carry that
+        # tenant into the message-context queries so a session/workspace name shared across tenants
+        # can't pull another tenant's messages into the batch. It also goes on every Message.id
+        # probe: the PK is (tenant_id, id), so an id-only lookup can't seek it and reads every
+        # partition's index. Flag off, the key is never prefixed, so the clause binds the instance
+        # tenant (the value every flag-off row carries): without it every (tenant_id, ...) index,
+        # the PK included, is scanned whole on every batch read. Flag on, an unfiltered read on the
+        # service session would span every tenant, so an un-prefixed key raises before any read.
+        # process_work_unit fails such a unit before it gets here; this is the backstop for any
+        # other caller. endregion
         if settings.MULTI_TENANT and parsed_key.tenant_id is None:
             raise ValueError(
                 f"work_unit_key {work_unit_key!r} has no tenant prefix but "
                 + "MULTI_TENANT is enabled; refusing an unscoped batch read"
             )
-        tenant_clause = (
-            models.Message.tenant_id == parsed_key.tenant_id
+        tenant_clause = models.Message.tenant_id == (
+            parsed_key.tenant_id
             if parsed_key.tenant_id is not None
-            else true()
+            else models.instance_tenant_id()
         )
 
         async with service_db("get_queue_item_batch") as db:

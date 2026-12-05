@@ -398,9 +398,9 @@ def prompts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[Any], list[Any]]
     seen: list[tuple[list[Any], list[Any]]] = []
     real = T.supersede_prompt
 
-    def capture(peer: str, new: list[Any], old: list[Any]) -> str:
+    def capture(peer: str, new: list[Any], old: list[Any], *rest: Any) -> str:
         seen.append((list(new), list(old)))
-        return real(peer, new, old)
+        return real(peer, new, old, *rest)
 
     monkeypatch.setattr(T, "supersede_prompt", capture)
     return seen
@@ -806,3 +806,23 @@ async def test_a_close_that_would_make_a_cycle_in_the_run_is_skipped(
     assert await closed_by(db_session, a) == b
     assert await closed_by(db_session, b) == c
     assert await closed_by(db_session, c) is None
+
+
+async def test_take_slot_does_not_wait_for_a_run_writing_its_slot(
+        db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+    """A run's write renews its slot row early and keeps it locked until it commits. Taking another
+    slot meanwhile must not wait for that write."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings.TEMPORAL, "MAX_CONCURRENT_RUNS", 2)
+    assert await T.take_slot("writer") is not None
+    # The writer's transaction: renew its slot and stay open.
+    await db_session.execute(text(
+        "UPDATE temporal_run_slots SET until = extract(epoch from now()) + 60 WHERE token = 'writer'"))
+    try:
+        got = await asyncio.wait_for(T.take_slot("other"), timeout=3)
+        assert got is not None
+    finally:
+        await db_session.rollback()
+    await T.release_slot("other")
+    await T.release_slot("writer")

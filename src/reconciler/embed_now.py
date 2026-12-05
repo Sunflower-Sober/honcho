@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import BackgroundTasks
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, bindparam, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
@@ -309,25 +309,36 @@ async def _persist_pgvector(
     claimed: list[_ClaimedChunk],
     vector_by_id: dict[int, list[float]],
 ) -> None:
-    """pgvector-only mode: write the vector and mark synced per row. The
-    ``sync_state='pending'`` guard keeps us idempotent if the reconciler synced
-    a row in the gap."""
-    for c in claimed:
-        await db.execute(
-            update(models.MessageEmbedding)
-            .where(
-                and_(
-                    models.MessageEmbedding.id == c.id,
-                    models.MessageEmbedding.sync_state == "pending",
-                )
-            )
-            .values(
-                sync_state="synced",
-                last_sync_at=func.now(),
-                sync_attempts=0,
-                embedding=vector_by_id[c.id],
-            )
+    """pgvector-only mode: write the vector and mark synced, all rows in one
+    executemany (one round trip under psycopg's pipeline, so the transaction is not
+    left idle between per-row statements while the event loop is busy). Each row
+    is keyed by (tenant_id, id), the primary key, so it seeks one partition's index
+    instead of probing every partition. The ``sync_state='pending'`` guard keeps us
+    idempotent if the reconciler synced a row in the gap."""
+    if not claimed:
+        return
+    t = models.MessageEmbedding.__table__
+    stmt = (
+        update(t)
+        .where(
+            t.c.tenant_id == bindparam("b_tenant"),
+            t.c.id == bindparam("b_id"),
+            t.c.sync_state == "pending",
         )
+        .values(
+            sync_state="synced",
+            last_sync_at=func.now(),
+            sync_attempts=0,
+            embedding=bindparam("b_embedding", type_=t.c.embedding.type),
+        )
+    )
+    await db.execute(
+        stmt,
+        [
+            {"b_tenant": c.tenant_id, "b_id": c.id, "b_embedding": vector_by_id[c.id]}
+            for c in claimed
+        ],
+    )
 
 
 async def _upsert_external(

@@ -23,6 +23,10 @@
 >   user's message never appears in a URL or an access log. The uvicorn access log is off.
 > - **`sam/`.** A Docker Compose stack and `config.toml` for running and testing the fork locally,
 >   with the dream schedule stated explicitly. `tests_sam/` holds the fork's own tests.
+> - **No HNSW index on message embeddings.** Every message search here filters to one user, and
+>   the index made bulk imports slow. A tenant that needs search across many
+>   users' messages needs an index again (a partial or per-workspace one); the downgrade of
+>   migration `f3a7c1e9d2b4` rebuilds the old one.
 
 
 ![Static Badge](https://img.shields.io/badge/Server-3.8.0-blue)

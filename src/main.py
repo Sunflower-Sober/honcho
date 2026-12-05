@@ -20,6 +20,7 @@ from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy.exc import DataError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from src import request_log
 from src._version import HONCHO_VERSION
 from src.backlog import DeriverMetricsPoller
 from src.cache.client import close_cache, init_cache
@@ -228,6 +229,8 @@ app = FastAPI(
     },
 )
 
+request_log.register_db_timing(engine.sync_engine)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -398,9 +401,25 @@ async def track_request(
         user_agent=request.headers.get(HEADER_USER_AGENT),
     )
 
+    stats, stats_token = request_log.start()
     try:
         start_time = time.perf_counter()
-        response = await call_next(request)
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        finally:
+            try:
+                request_log.log_request(
+                    stats,
+                    route=get_route_template(request),
+                    method=request.method,
+                    status=status,
+                    total_s=time.perf_counter() - start_time,
+                )
+            except Exception:
+                # Never let the log line mask the response or the real error.
+                logger.warning("request log line failed", exc_info=True)
 
         # Track metrics if enabled
         if settings.METRICS.ENABLED:
@@ -414,5 +433,6 @@ async def track_request(
 
         return response
     finally:
+        request_log.finish(stats_token)
         reset_client_context(client_tokens)
         request_context.reset(token)

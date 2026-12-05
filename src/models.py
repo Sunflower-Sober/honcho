@@ -723,21 +723,11 @@ class MessageEmbedding(Base, TenantPartitioned):
         # and tenant-bound — but the reconciler alone settles the column order.
         # endregion
         Index("ix_message_embeddings_message_tenant", "message_id", "tenant_id"),
-        # region ai
-        # HNSW is a single-column vector index (can't lead with tenant_id); it
-        # becomes per-partition automatically under HASH(tenant_id).
-        # endregion
-        Index(
-            "ix_message_embeddings_embedding_hnsw",
-            "embedding",
-            postgresql_using="hnsw",
-            postgresql_with={"m": 16, "ef_construction": 64},
-            postgresql_ops={"embedding": "vector_cosine_ops"},
-        ),
-        # This index holds only the pending rows, for the cross-tenant reads of the
-        # reconciler. Thus it has no tenant_id prefix. Every sync_state predicate is
-        # 'pending', so a full index only adds an entry for each sync (see revision
-        # a3f9c2e81d47).
+        # No HNSW index on embedding (revision f3a7c1e9d2b4): every read filters on one workspace
+        # and sorts exactly, and the index slowed each embedding write-back. The index below holds
+        # only the pending rows, for the cross-tenant reads of the reconciler. Thus it has no
+        # tenant_id prefix. Every sync_state predicate is 'pending', so a full index only adds an
+        # entry for each sync (see revision a3f9c2e81d47).
         Index(
             "ix_message_embeddings_pending_claim",
             text("last_sync_at NULLS FIRST"),

@@ -426,3 +426,33 @@ async def test_stale_cleanup_gate_zero_interval_runs_every_poll(
     await qm._maybe_cleanup_stale_work_units()  # pyright: ignore[reportPrivateUsage]
     await qm._maybe_cleanup_stale_work_units()  # pyright: ignore[reportPrivateUsage]
     assert runs["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_polling_loop_starts_the_temporal_sweep_while_every_worker_is_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sweep sat behind the capacity check, so it never ran while all workers were busy (a heavy
+    ingest), and rows a pass left pending waited for a free worker."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from src.deriver import queue_manager as qm_mod
+
+    qm = qm_mod.QueueManager()
+    qm.semaphore = MagicMock(locked=MagicMock(return_value=True))  # every worker busy
+    sweeps = {"n": 0}
+    sleeps = {"n": 0}
+
+    def fake_sweep() -> None:
+        sweeps["n"] += 1
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] >= 3:
+            qm.shutdown_event.set()
+
+    monkeypatch.setattr(qm, "_maybe_temporal_sweep", fake_sweep)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    await qm.polling_loop()
+    assert sweeps["n"] >= 1
