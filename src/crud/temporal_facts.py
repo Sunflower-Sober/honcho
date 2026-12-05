@@ -142,6 +142,31 @@ class TemporalResult:
     busy: bool = False  # another worker held the collection's lock; it takes these rows
     failed: bool = False  # the LLM call failed; the rows stay pending
     no_slot: bool = False  # every run slot (TEMPORAL_MAX_CONCURRENT_RUNS) was busy; rows stay pending
+    self_pairs: int = 0  # pairs the judge proposed of a fact with itself, dropped
+    cycles_skipped: int = 0  # closes skipped because they would close a cycle in this run
+
+
+def _closes_new(new: Pending, old: Old) -> bool:
+    """Whether the pair closes the NEW row (by the old one) rather than the OLD row: the old
+    fact was said after the new one, or the new fact is about a time before the old one
+    started and before it was said."""
+    old_from, old_said = _utc(old.valid_from), _utc(old.said_at)
+    return old_said > _utc(new.said_at) or (new.valid_from < old_from and new.valid_from < old_said)
+
+
+def _leads_back(closer_of: dict[str, str], closer: str, row: str) -> bool:
+    """Whether `closer` is `row` or is closed, through this run's closes, by a chain that
+    reaches `row`: closing `row` by `closer` would then make a cycle."""
+    seen: set[str] = set()
+    while closer not in seen:
+        if closer == row:
+            return True
+        seen.add(closer)
+        nxt = closer_of.get(closer)
+        if nxt is None:
+            return False
+        closer = nxt
+    return False
 
 
 def supersede_prompt(peer: str, new: list[Pending], old: list[Old]) -> str:
@@ -551,6 +576,8 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
         # Earlier pending rows are candidates for later ones; ties break by id, whether a row
         # is ready or waiting.
         pending.sort(key=lambda p: (p.said_at, p.id))
+        run_order = {p.id: i for i, p in enumerate(pending)}
+        pending_by_id = {p.id: p for p in pending}
         old_by_id: dict[str, Old] = {}
         per_new: list[list[str]] = []
         t_read = time.perf_counter()
@@ -669,18 +696,37 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
             select(D.id).where(D.tenant_id == tenant, D.workspace_name == workspace_name, live,
                                D.id.in_([p.id for p in pending]))
         )).all()} if pending else set()
+        # closed id -> closer id, for this run's closes (the cycle backstop below)
+        closer_of: dict[str, str] = {}
         for new, old in closes:
+            # The OLD list is shared by the whole run, so the judge can pair a NEW row with a
+            # pending row of this run it was never a candidate for: itself (dropped), or a row
+            # after it in the run's order. A backwards pair swaps roles, so the later row is
+            # NEW, and then the unchanged time rules below decide which of the two is closed:
+            # both directions of a pair reduce to one ordered pair and one decision.
+            if old.id == new.id:
+                result.self_pairs += 1
+                continue
+            if old.id in run_order and run_order[old.id] > run_order[new.id]:
+                new, old = pending_by_id[old.id], Old(new.id, new.new_content or new.content,
+                                                      new.said_at, new.valid_from)
             if new.closed_by is not None or new.id not in still:
                 continue
-            old_from = _utc(old.valid_from)
-            old_said = _utc(old.said_at)
-            # A candidate said after the new row (it arrived later, or the row waited after a
-            # failed run) is the newer fact: the new row is the one closed, never the candidate.
-            if old_said > _utc(new.said_at) or (new.valid_from < old_from and new.valid_from < old_said):
+            if _closes_new(new, old):
                 # The new fact is about a time before the old one was even said ("I lived
-                # in Leeds three years ago" after "I live in York"): it is history already.
+                # in Leeds three years ago" after "I live in York"), or the candidate was said
+                # after the new row (it arrived later, or the row waited after a failed run):
+                # the new row is the one closed, never the candidate.
+                if _leads_back(closer_of, old.id, new.id):
+                    result.cycles_skipped += 1
+                    continue
                 new.closed_by = old
+                closer_of[new.id] = old.id
                 continue
+            if _leads_back(closer_of, new.id, old.id):
+                result.cycles_skipped += 1
+                continue
+            old_from = _utc(old.valid_from)
             # The old fact stopped when the new one started, but never later than when
             # the peer said so (a moved appointment closes the old one now, not on the new
             # date) and never before the old fact began.
@@ -696,6 +742,7 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
             if closed.rowcount:
                 result.closed += 1
                 result.closes.append((old.id, new.id))
+                closer_of[old.id] = new.id
 
         processed = 0
         for p in pending:
@@ -728,6 +775,9 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
         await db.commit()
         result.processed = processed if not llm_failed else len(pending)
     result.ms_total = (time.perf_counter() - t0) * 1000
+    if result.self_pairs or result.cycles_skipped:
+        logger.warning("temporal: dropped %d self-pairs and skipped %d cycle closes for %s/%s",
+                       result.self_pairs, result.cycles_skipped, observer, observed)
     logger.info(
         "temporal: %d processed, %d candidates, %d closed, %d llm calls, %.0f ms (candidates %.0f, llm %.0f)%s",
         result.processed, result.candidates, result.closed, result.llm_calls,
@@ -780,7 +830,8 @@ async def apply_temporal_backlog(workspace_name: str, *, observer: str, observed
                     if capped:
                         await release_slot(token)
                 runs += 1
-                for f in ("processed", "candidates", "closed", "llm_calls", "input_tokens", "output_tokens"):
+                for f in ("processed", "candidates", "closed", "llm_calls", "input_tokens", "output_tokens",
+                          "self_pairs", "cycles_skipped"):
                     setattr(total, f, getattr(total, f) + getattr(r, f))
                 total.closes += r.closes
                 if r.failed or r.processed < PENDING_LIMIT:

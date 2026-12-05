@@ -42,11 +42,13 @@ async def make_collection(db: AsyncSession) -> tuple[str, str, str]:
 
 
 async def add_fact(db: AsyncSession, ws: str, content: str, emb: list[float], *, processed: bool,
-                   age_min: int = 0) -> str:
+                   age_min: int = 0, doc_id: str | None = None, said: dt.datetime | None = None) -> str:
     now = dt.datetime.now(dt.UTC)
+    said = said or now - dt.timedelta(minutes=age_min)
     d = models.Document(workspace_name=ws, observer="u", observed="u", session_name=None, content=content,
-                        level="explicit", embedding=emb,
-                        internal_metadata={"message_created_at": (now - dt.timedelta(minutes=age_min)).isoformat()})
+                        level="explicit", embedding=emb, internal_metadata={"message_created_at": said.isoformat()})
+    if doc_id is not None:
+        d.id = doc_id
     db.add(d)
     await db.flush()
     if processed:
@@ -625,3 +627,182 @@ async def test_a_multi_run_pass_gives_its_slot_back_between_runs(
     r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
     assert r.processed == 3
     assert seen[:6] == ["take", "release"] * 3  # one slot per run, given back after each
+
+
+async def test_a_fact_never_closes_itself(db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any],
+                                          caplog: pytest.LogCaptureFixture):
+    """Two facts of one run, the earlier a candidate of the later: the earlier is both NEW and OLD
+    in the prompt. A judge that pairs it with itself closes nothing."""
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user likes cooking", unit(0, 0.1), processed=True)  # soup is judged
+    soup = await add_fact(db_session, ws, "user made soup", unit(0), processed=False, age_min=10)
+    later = await add_fact(db_session, ws, "user froze some soup", unit(0, 0.2), processed=False, age_min=5)
+    await db_session.commit()
+
+    def pair_soup_with_itself():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = [i + 1 for i, x in enumerate(olds) if x.id == soup]
+        assert soup in at and o_at  # the self-pair is on offer: earlier pending rows are candidates
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[soup], old=o_at)])
+
+    llm["behaviour"] = pair_soup_with_itself
+    with caplog.at_level(logging.WARNING, logger="src.crud.temporal_facts"):
+        r = await run_once(ws, o, u)
+    assert r.self_pairs == 1 and r.closed == 0
+    assert await closed_by(db_session, soup) is None
+    assert await closed_by(db_session, later) is None
+    assert any("dropped 1 self-pairs and skipped 0 cycle closes" in m for m in caplog.messages)
+    assert not (await state(db_session, [soup]))[soup][0]  # marked done
+
+
+async def test_an_earlier_pending_row_of_the_same_run_is_still_closed_by_a_later_one(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """The guard drops self-pairs only: a real pair inside one run still closes, next to a
+    self-pair in the same answer."""
+    ws, o, u = await make_collection(db_session)
+    night = await add_fact(db_session, ws, "user works night shifts", unit(0), processed=False, age_min=10)
+    day = await add_fact(db_session, ws, "user moved to day shifts", unit(0, 0.2), processed=False, age_min=5)
+    await db_session.commit()
+
+    def close_night_by_day_and_day_by_itself():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert night in o_at  # an earlier pending row is a candidate for the later one
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[day], old=[o_at[night]] +
+                                                            ([o_at[day]] if day in o_at else []))])
+
+    llm["behaviour"] = close_night_by_day_and_day_by_itself
+    r = await run_once(ws, o, u)
+    assert r.closed == 1
+    assert await closed_by(db_session, night) == day
+    assert await closed_by(db_session, day) is None
+
+
+async def test_two_facts_of_one_message_never_close_each_other(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """Two facts said at the same time, each judged with the other in the shared OLD list. The
+    backwards pair is turned round, so the later row in the run's order closes the earlier one and
+    the later one stays current."""
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user drinks coffee", unit(0, 0.1), processed=True)  # both are judged
+    a = await add_fact(db_session, ws, "user drinks tea now", unit(0), processed=False, age_min=5)
+    b = await add_fact(db_session, ws, "user quit coffee", unit(0, 0.05), processed=False, age_min=5)
+    same = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)).isoformat()  # one message: equal said_at
+    await db_session.execute(text(
+        "UPDATE documents SET internal_metadata = jsonb_set(internal_metadata, '{message_created_at}', "
+        "to_jsonb(CAST(:t AS text))), created_at = CAST(:t AS timestamptz) WHERE id IN (:a, :b)"),
+        {"t": same, "a": a, "b": b})
+    # A later row puts both in the shared OLD list (each is its candidate).
+    await add_fact(db_session, ws, "user likes green tea", unit(0, 0.07), processed=False, age_min=1)
+    await db_session.commit()
+    seen: dict[str, str] = {}
+
+    def close_both_ways():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert {a, b} <= set(at) and {a, b} <= set(o_at)
+        # judged is in the run's order (said_at, then id)
+        seen["first"], seen["second"] = sorted([a, b], key=lambda x: at[x])
+        first, second = seen["first"], seen["second"]
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[second], old=[o_at[first]]),
+                                         T.SupersedeChoice(new=at[first], old=[o_at[second]])])
+
+    llm["behaviour"] = close_both_ways
+    r = await run_once(ws, o, u)
+    assert r.self_pairs == 0
+    assert await closed_by(db_session, seen["first"]) == seen["second"]
+    assert await closed_by(db_session, seen["second"]) is None
+
+
+async def test_a_backwards_pair_said_later_still_closes_the_earlier_fact(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """The judge pairs NEW = the earlier fact with OLD = a fact of the same run said strictly later
+    (listed as OLD for a third row). The later fact closes the earlier one, as the reverse branch
+    always did."""
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user lives in York", unit(3, 0.0, 4), processed=True)  # both are judged
+    earlier = await add_fact(db_session, ws, "user lives in Hull", unit(3, 0.03, 4), processed=False, age_min=30)
+    later = await add_fact(db_session, ws, "user moved to Leeds", unit(3, 0.06, 4), processed=False, age_min=20)
+    await add_fact(db_session, ws, "user likes Leeds", unit(3, 0.08, 4), processed=False, age_min=10)
+    await db_session.commit()
+
+    def earlier_closed_by_later_backwards():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert earlier in at and later in o_at
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[earlier], old=[o_at[later]])])
+
+    llm["behaviour"] = earlier_closed_by_later_backwards
+    r = await run_once(ws, o, u)
+    assert r.self_pairs == 0
+    assert await closed_by(db_session, earlier) == later
+    assert await closed_by(db_session, later) is None
+
+
+@pytest.mark.parametrize("york_first", [True, False])
+@pytest.mark.parametrize("judged_as", ["york_new", "leeds_new", "both"])
+async def test_one_message_history_pair_is_decided_once_whatever_the_direction(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any], york_first: bool, judged_as: str):
+    """"I live in York" and "I lived in Leeds three years ago" from one message (equal said_at; the
+    run orders them by id). Whichever row the judge calls NEW, and in either run order, the pair
+    gets one decision: Leeds is history, closed by York."""
+    ws, o, u = await make_collection(db_session)
+    said = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    await add_fact(db_session, ws, "user lives in Hull", unit(3, 0.0, 4), processed=True)  # both are judged
+    york_id, leeds_id = ("a" * 21, "b" * 21) if york_first else ("b" * 21, "a" * 21)
+    york = await add_fact(db_session, ws, "user lives in York", unit(3, 0.03, 4), processed=False, said=said,
+                          doc_id=york_id)
+    leeds = await add_fact(db_session, ws, "user lived in Leeds three years ago", unit(3, 0.05, 4),
+                           processed=False, said=said, doc_id=leeds_id)
+    # A later row puts both in the shared OLD list.
+    await add_fact(db_session, ws, "user likes York", unit(3, 0.07, 4), processed=False, age_min=1)
+    await db_session.commit()
+
+    def judge():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert {york, leeds} <= set(at) and {york, leeds} <= set(o_at)
+        pairs = {"york_new": [(york, leeds)], "leeds_new": [(leeds, york)],
+                 "both": [(york, leeds), (leeds, york)]}[judged_as]
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[n], old=[o_at[x]]) for n, x in pairs])
+
+    llm["behaviour"] = judge
+    r = await run_once(ws, o, u)
+    assert r.self_pairs == 0 and r.cycles_skipped == 0
+    assert await closed_by(db_session, leeds) == york
+    assert await closed_by(db_session, york) is None
+
+
+async def test_a_close_that_would_make_a_cycle_in_the_run_is_skipped(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any], monkeypatch: pytest.MonkeyPatch):
+    """Backstop: A closed by B and B by C (forward closes), then a history close of C by A
+    would close the loop. It is skipped. The time rules are forced here (one pair is decided
+    as history) because they do not produce such a loop on their own."""
+    ws, o, u = await make_collection(db_session)
+    await add_fact(db_session, ws, "user drinks coffee", unit(0, 0.1), processed=True)  # all are judged
+    a = await add_fact(db_session, ws, "user drinks tea", unit(0), processed=False, age_min=30)
+    b = await add_fact(db_session, ws, "user drinks water", unit(0, 0.03), processed=False, age_min=20)
+    c = await add_fact(db_session, ws, "user drinks juice", unit(0, 0.05), processed=False, age_min=10)
+    await db_session.commit()
+    real = T._closes_new
+    monkeypatch.setattr(T, "_closes_new", lambda new, old: (new.id, old.id) == (c, a) or real(new, old))
+
+    def judge():
+        judged, olds = prompts[-1]
+        at = {p.id: i + 1 for i, p in enumerate(judged)}
+        o_at = {x.id: i + 1 for i, x in enumerate(olds)}
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=at[b], old=[o_at[a]]),
+                                         T.SupersedeChoice(new=at[c], old=[o_at[b]]),
+                                         T.SupersedeChoice(new=at[c], old=[o_at[a]])])
+
+    llm["behaviour"] = judge
+    r = await run_once(ws, o, u)
+    assert r.cycles_skipped == 1
+    assert await closed_by(db_session, a) == b
+    assert await closed_by(db_session, b) == c
+    assert await closed_by(db_session, c) is None
