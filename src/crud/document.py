@@ -185,9 +185,11 @@ async def query_documents_recent(
     observed: str,
     limit: int = 10,
     session_name: str | None = None,
+    current_only: bool = False,
 ) -> Sequence[models.Document]:
     """
-    Query most recent documents.
+    Query most recent documents. ``current_only`` leaves out facts supersede closed
+    (valid_to set): the dreamer must not read an ended fact as current.
 
     Args:
         db: Database session
@@ -210,6 +212,8 @@ async def query_documents_recent(
 
     if session_name is not None:
         stmt = stmt.where(models.Document.session_name == session_name)
+    if current_only:
+        stmt = stmt.where(models.Document.valid_to.is_(None))
 
     stmt = stmt.order_by(models.Document.created_at.desc()).limit(limit)
 
@@ -487,6 +491,7 @@ async def _query_documents_pgvector(
     filters: dict[str, Any] | None,
     max_distance: float | None,
     top_k: int,
+    current_only: bool = False,
 ) -> list[models.Document]:
     """pgvector similarity search — pure DB operation."""
     stmt = (
@@ -502,6 +507,8 @@ async def _query_documents_pgvector(
         stmt = stmt.where(
             models.Document.embedding.cosine_distance(embedding) <= max_distance
         )
+    if current_only:
+        stmt = stmt.where(models.Document.valid_to.is_(None))
 
     stmt = apply_filter(stmt, models.Document, filters)
     stmt = stmt.order_by(models.Document.embedding.cosine_distance(embedding)).limit(
@@ -523,9 +530,12 @@ async def query_documents(
     max_distance: float | None = None,
     top_k: int = 5,
     embedding: list[float] | None = None,
+    current_only: bool = False,
 ) -> Sequence[models.Document]:
     """
-    Query documents using semantic similarity.
+    Query documents using semantic similarity. ``current_only`` leaves out facts supersede
+    closed (valid_to set); with an external vector store they are dropped after the fetch, so
+    fewer than ``top_k`` can come back.
 
     When *db* is provided the caller owns the session lifetime.  When *db* is
     ``None`` the function opens (and closes) its own short-lived session so that
@@ -570,6 +580,7 @@ async def query_documents(
                 filters,
                 max_distance,
                 top_k,
+                current_only,
             )
         async with tracked_db("query_documents.pgvector", read_only=True) as managed_db:
             docs = await _query_documents_pgvector(
@@ -581,6 +592,7 @@ async def query_documents(
                 filters,
                 max_distance,
                 top_k,
+                current_only,
             )
             for doc in docs:
                 managed_db.expunge(doc)
@@ -601,7 +613,7 @@ async def query_documents(
         return []
 
     if db is not None:
-        return await fetch_documents_by_ids(
+        fetched = await fetch_documents_by_ids(
             db=db,
             workspace_name=workspace_name,
             observer=observer,
@@ -609,6 +621,7 @@ async def query_documents(
             document_ids=document_ids,
             filters=filters,
         )
+        return [d for d in fetched if d.valid_to is None] if current_only else fetched
     async with tracked_db("query_documents.fetch", read_only=True) as managed_db:
         docs = await fetch_documents_by_ids(
             db=managed_db,
@@ -620,7 +633,7 @@ async def query_documents(
         )
         for doc in docs:
             managed_db.expunge(doc)
-        return docs
+        return [d for d in docs if d.valid_to is None] if current_only else docs
 
 
 def _normalize_content(content: str) -> str:

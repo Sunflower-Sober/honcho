@@ -584,6 +584,10 @@ async def test_a_late_judged_row_is_closed_by_a_newer_candidate_never_the_revers
     await run_once(ws, o, u)
     assert await closed_by(db_session, moved) is None  # the newer fact stays current
     assert await closed_by(db_session, lives) == moved  # the late row is the one closed
+    vf, vt = (await db_session.execute(select(models.Document.valid_from, models.Document.valid_to).where(
+        models.Document.tenant_id == models.scoped_tenant_id(), models.Document.id == lives))).one()
+    await db_session.commit()
+    assert vt >= vf  # never an interval that ends before it starts
 
 
 async def test_a_candidate_said_at_the_same_time_is_closed_as_usual(db_session: AsyncSession, llm: dict[str, Any]):
@@ -627,6 +631,76 @@ async def test_a_multi_run_pass_gives_its_slot_back_between_runs(
     r = await T.apply_temporal_backlog(ws, observer=o, observed=u)
     assert r.processed == 3
     assert seen[:6] == ["take", "release"] * 3  # one slot per run, given back after each
+
+
+async def test_a_row_closed_by_a_later_said_fact_still_closes_its_earlier_olds(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    before = await add_fact(db_session, ws, "user works at the bakery", unit(0), processed=True)
+    after = await add_fact(db_session, ws, "user works at the library", unit(0, 0.2), processed=True)
+    new = await add_fact(db_session, ws, "user works at the cafe", unit(0, 0.1), processed=False)
+    await set_said(db_session, before, now - dt.timedelta(days=30), processed=True)
+    await set_said(db_session, new, now - dt.timedelta(days=10), processed=False)
+    await set_said(db_session, after, now - dt.timedelta(days=1), processed=True)
+
+    def later_said_first():
+        judged, olds = prompts[-1]
+        at = {x.id: i + 1 for i, x in enumerate(olds)}
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=1, old=[at[after], at[before]])])
+
+    llm["behaviour"] = later_said_first
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, new) == after  # the later-said fact closes the new row
+    assert await closed_by(db_session, before) == new  # and the new row still closes the earlier one
+    assert await closed_by(db_session, after) is None
+
+
+async def test_a_plan_closed_before_its_date_ends_where_it_would_have_begun(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """The normal close keeps valid_to >= valid_from, as the self-close does: a plan said on
+    day 1 for day 31 and replaced on day 10 ends on day 31, not day 10."""
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    plan = await add_fact(db_session, ws, "user has a dentist visit at Corran Street", unit(0), processed=True)
+    await set_said(db_session, plan, now - dt.timedelta(days=30), processed=True)
+    await db_session.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(),
+                                                           models.Document.id == plan).values(valid_from=now))
+    await db_session.commit()
+    new = await add_fact(db_session, ws, "user cancelled the dentist visit at Corran Street", unit(0, 0.1),
+                         processed=False)
+    await set_said(db_session, new, now - dt.timedelta(days=20), processed=False)
+    llm["behaviour"] = lambda: T.SupersedeOutput(closes=[T.SupersedeChoice(new=1, old=[1])])
+    await run_once(ws, o, u)
+    vf, vt, by = (await db_session.execute(select(models.Document.valid_from, models.Document.valid_to,
+                                                  models.Document.superseded_by)
+                                           .where(models.Document.tenant_id == models.scoped_tenant_id(),
+                                                  models.Document.id == plan))).one()
+    await db_session.commit()
+    assert by == new and vt is not None and vt >= vf
+
+
+async def test_the_earliest_said_of_two_new_facts_closes_the_old_one_whatever_the_order(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    old = await add_fact(db_session, ws, "user works at the bakery", unit(0), processed=True)
+    await set_said(db_session, old, now - dt.timedelta(days=30), processed=True)
+    first = await add_fact(db_session, ws, "user works at the library", unit(0, 0.1), processed=False)
+    second = await add_fact(db_session, ws, "user works at the cafe", unit(0, 0.2), processed=False)
+    await set_said(db_session, first, now - dt.timedelta(days=10), processed=False)
+    await set_said(db_session, second, now - dt.timedelta(days=5), processed=False)
+
+    def later_first():
+        judged, olds = prompts[-1]
+        n = {x.id: i + 1 for i, x in enumerate(judged)}
+        at = {x.id: i + 1 for i, x in enumerate(olds)}
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=n[second], old=[at[old]]),
+                                         T.SupersedeChoice(new=n[first], old=[at[old]])])
+
+    llm["behaviour"] = later_first
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, old) == first
 
 
 async def test_a_fact_never_closes_itself(db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any],
@@ -780,9 +854,10 @@ async def test_one_message_history_pair_is_decided_once_whatever_the_direction(
 
 async def test_a_close_that_would_make_a_cycle_in_the_run_is_skipped(
         db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any], monkeypatch: pytest.MonkeyPatch):
-    """Backstop: A closed by B and B by C (forward closes), then a history close of C by A
-    would close the loop. It is skipped. The time rules are forced here (one pair is decided
-    as history) because they do not produce such a loop on their own."""
+    """Backstop: A closed by B, B by C and C by A (history) would be a loop; one close is
+    skipped. The time rules are forced here (one pair is decided as history) because they do not
+    produce such a loop on their own. A history close by a fact said before the row goes last,
+    so A by B and B by C go in, and C by A would close the loop."""
     ws, o, u = await make_collection(db_session)
     await add_fact(db_session, ws, "user drinks coffee", unit(0, 0.1), processed=True)  # all are judged
     a = await add_fact(db_session, ws, "user drinks tea", unit(0), processed=False, age_min=30)
@@ -806,6 +881,100 @@ async def test_a_close_that_would_make_a_cycle_in_the_run_is_skipped(
     assert await closed_by(db_session, a) == b
     assert await closed_by(db_session, b) == c
     assert await closed_by(db_session, c) is None
+
+
+async def test_a_backwards_pair_and_two_closers_of_one_row(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """Both rules in one run. The judge pairs the library row with the later cafe row backwards
+    (swapped: the library is closed by the cafe), and both new rows close the bakery: the
+    earliest-said closer (the library) wins, whatever the model's order."""
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    bakery = await add_fact(db_session, ws, "user works at the bakery", unit(0), processed=True)
+    await set_said(db_session, bakery, now - dt.timedelta(days=30), processed=True)
+    library = await add_fact(db_session, ws, "user works at the library", unit(0, 0.1), processed=False)
+    cafe = await add_fact(db_session, ws, "user works at the cafe", unit(0, 0.2), processed=False)
+    later = await add_fact(db_session, ws, "user likes the cafe", unit(0, 0.25), processed=False)
+    await set_said(db_session, library, now - dt.timedelta(days=10), processed=False)
+    await set_said(db_session, cafe, now - dt.timedelta(days=5), processed=False)
+    await set_said(db_session, later, now - dt.timedelta(days=1), processed=False)
+
+    def judge():
+        judged, olds = prompts[-1]
+        n = {x.id: i + 1 for i, x in enumerate(judged)}
+        at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert {library, cafe} <= set(n) and {bakery, cafe} <= set(at)
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=n[cafe], old=[at[bakery]]),
+                                         T.SupersedeChoice(new=n[library], old=[at[cafe], at[bakery]])])
+
+    llm["behaviour"] = judge
+    r = await run_once(ws, o, u)
+    assert r.self_pairs == 0 and r.cycles_skipped == 0
+    assert await closed_by(db_session, bakery) == library
+    assert await closed_by(db_session, library) == cafe
+    assert await closed_by(db_session, cafe) is None
+
+
+async def test_a_history_closer_deleted_during_the_call_leaves_the_row_to_its_other_closer(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """York (said after Leeds) would close Leeds as history, but is deleted while the call runs:
+    the later fact that also closes Leeds does so, instead of Leeds staying open."""
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    leeds = await add_fact(db_session, ws, "user lives in Leeds", unit(0, 0.1), processed=False)
+    york = await add_fact(db_session, ws, "user lives in York", unit(0), processed=True)
+    flat = await add_fact(db_session, ws, "user lives in Leeds in a flat", unit(0, 0.2), processed=False)
+    await set_said(db_session, leeds, now - dt.timedelta(days=20), processed=False)
+    await set_said(db_session, york, now - dt.timedelta(days=5), processed=True)
+    await set_said(db_session, flat, now - dt.timedelta(days=3), processed=False)
+
+    async def delete_york_then_judge():
+        judged, olds = prompts[-1]
+        n = {x.id: i + 1 for i, x in enumerate(judged)}
+        at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert {leeds, flat} <= set(n) and {york, leeds} <= set(at)
+        async with T.tracked_db("t") as db:
+            await db.execute(update(models.Document).where(models.Document.tenant_id == models.scoped_tenant_id(),
+                                                           models.Document.id == york)
+                             .values(deleted_at=dt.datetime.now(dt.UTC)))
+            await db.commit()
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=n[leeds], old=[at[york]]),
+                                         T.SupersedeChoice(new=n[flat], old=[at[leeds]])])
+
+    llm["behaviour"] = delete_york_then_judge
+    await run_once(ws, o, u)
+    assert await closed_by(db_session, leeds) == flat
+    assert await closed_by(db_session, flat) is None
+
+
+async def test_a_correction_beats_a_history_close_by_a_fact_said_before_the_row(
+        db_session: AsyncSession, llm: dict[str, Any], prompts: list[Any]):
+    """York (day 1), then "lived in Leeds three years ago" (day 10: history, closed by York), then
+    a correction of the Leeds fact (day 15) that closes it: Leeds points to its correction."""
+    ws, o, u = await make_collection(db_session)
+    now = dt.datetime.now(dt.UTC)
+    york = await add_fact(db_session, ws, "user lives in York", unit(0), processed=True)
+    leeds = await add_fact(db_session, ws, "user lived in Leeds three years ago", unit(0, 0.1), processed=False)
+    fix = await add_fact(db_session, ws, "user lived in Leeds in a flat, not a house", unit(0, 0.2),
+                         processed=False)
+    await set_said(db_session, york, now - dt.timedelta(days=30), processed=True)
+    await set_said(db_session, leeds, now - dt.timedelta(days=20), processed=False)
+    await set_said(db_session, fix, now - dt.timedelta(days=15), processed=False)
+
+    def judge():
+        judged, olds = prompts[-1]
+        n = {x.id: i + 1 for i, x in enumerate(judged)}
+        at = {x.id: i + 1 for i, x in enumerate(olds)}
+        assert {leeds, fix} <= set(n) and {york, leeds} <= set(at)
+        return T.SupersedeOutput(closes=[T.SupersedeChoice(new=n[leeds], old=[at[york]]),
+                                         T.SupersedeChoice(new=n[fix], old=[at[leeds]])])
+
+    llm["behaviour"] = judge
+    r = await run_once(ws, o, u)
+    assert r.cycles_skipped == 0
+    assert await closed_by(db_session, leeds) == fix
+    assert await closed_by(db_session, york) is None
+    assert await closed_by(db_session, fix) is None
 
 
 async def test_take_slot_does_not_wait_for_a_run_writing_its_slot(

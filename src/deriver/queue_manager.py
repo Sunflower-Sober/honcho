@@ -352,6 +352,7 @@ class QueueManager:
                 await self.reconciler_scheduler.start()
             except Exception:
                 logger.exception("Failed to start reconciler scheduler")
+            await self._rearm_dreams()
 
         # Run the polling loop directly in this task
         logger.debug("Starting polling loop directly")
@@ -361,6 +362,18 @@ class QueueManager:
             await self.polling_loop()
         finally:
             await self.cleanup()
+
+    async def _rearm_dreams(self) -> None:
+        """Dream timers are in-process, so the last deriver's were cancelled when it
+        stopped: set them again from the database (DreamScheduler.rearm). A failure is
+        logged and the deriver starts anyway; the next conclusion for a pair schedules its
+        dream as before."""
+        try:
+            await self.dream_scheduler.rearm()
+        except Exception:
+            logger.exception("Failed to re-arm dream timers at start")
+            if settings.SENTRY.ENABLED:
+                sentry_sdk.capture_exception()
 
     async def shutdown(self, sig: signal.Signals) -> None:
         """Handle graceful shutdown"""

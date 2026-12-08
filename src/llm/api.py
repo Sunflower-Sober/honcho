@@ -44,6 +44,7 @@ from .types import (
     LLMTelemetryContext,
     ReasoningEffortType,
     StreamingResponseWithMetadata,
+    WriteRetry,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
+    write_retry: WriteRetry | None = None,
     messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -118,6 +120,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
+    write_retry: WriteRetry | None = None,
     messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -153,6 +156,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
+    write_retry: WriteRetry | None = None,
     messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -187,6 +191,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
+    write_retry: WriteRetry | None = None,
     messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     max_input_tokens: int | None = None,
     trace_name: str | None = None,
@@ -527,6 +532,7 @@ async def honcho_llm_call(
             max_forced_iterations=max_forced_iterations,
             budget_line=budget_line,
             final_call_tools=final_call_tools,
+            write_retry=write_retry,
             response_model=response_model,
             json_mode=json_mode,
             temperature=temperature,

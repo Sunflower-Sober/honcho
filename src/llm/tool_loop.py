@@ -69,6 +69,7 @@ from .types import (
     LLMTelemetryContext,
     StreamingResponseWithMetadata,
     VerbosityType,
+    WriteRetry,
 )
 
 _P = ParamSpec("_P")
@@ -225,6 +226,19 @@ def _assistant_turn(response: HonchoLLMCallResponse[Any]) -> AIMessage:
     if response.message is None:
         raise RuntimeError("A tool-call response carries no assistant message")
     return response.message
+
+
+def _turn_with_only_calls(message: AIMessage, call_ids: set[str]) -> AIMessage:
+    """`message` keeping only the tool calls in `call_ids`.
+
+    Every tool call in a replayed turn needs a result, so calls that were not
+    run (a tool the final call was not offered) are dropped from the turn.
+    """
+    if all(call.id in call_ids for call in message.tool_calls):
+        return message
+    return message.model_copy(
+        update={"tool_calls": [c for c in message.tool_calls if c.id in call_ids]}
+    )
 
 
 def _without_stale_thinking(
@@ -473,6 +487,7 @@ async def execute_tool_loop(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
+    write_retry: WriteRetry | None = None,
 ) -> HonchoLLMCallResponse[Any] | StreamingResponseWithMetadata:
     """Run the iterative tool calling loop for agentic LLM interactions.
 
@@ -487,6 +502,12 @@ async def execute_tool_loop(
     it offers no tools, so the model must answer. With `final_call_tools`, it
     offers those tools instead (for an agent whose output is its writes), and
     any calls it makes are executed; no further call follows them.
+
+    With `write_retry`, the loop asks it once, when it is about to end (the
+    model answered without a tool call, or the final call ran). If it returns
+    a message, the model gets exactly one more call with that message and
+    only `final_call_tools`, and the loop ends after it. Calls made in that
+    round carry `"write_retry": True` in `tool_calls_made`.
 
     Each iteration and the final call retry under `retry_condition`, which
     the caller builds with `llm_retry_condition` for its model config.
@@ -507,6 +528,10 @@ async def execute_tool_loop(
         raise ValidationException(
             "final_call_tools cannot be combined with stream_final: the final "
             + "call would have to both stream an answer and run tools"
+        )
+    if write_retry is not None and not final_call_tools:
+        raise ValidationException(
+            "write_retry needs final_call_tools: the retry round offers only them"
         )
 
     conversation_messages: list[ChatMessage] = (
@@ -546,6 +571,90 @@ async def execute_tool_loop(
     # last rewrote history (truncation) or changed the tool set; models with
     # preserved thinking get them without those blocks.
     stale_thinking_before = 0
+    # Set when the model ended on its own answer and `write_retry` asked for
+    # one more round.
+    ended_response: HonchoLLMCallResponse[Any] | None = None
+    retry_nudge: str | None = None
+
+    async def _write_retry_round(
+        nudge: str, call_number: int, stale_before: int
+    ) -> HonchoLLMCallResponse[Any]:
+        """One call offering only `final_call_tools`, after `nudge`; runs its calls."""
+        assert final_call_tools  # checked on entry
+        conversation_messages.append(UserMessage(content=nudge))
+        current_attempt.set(1)
+
+        async def _retry_call() -> HonchoLLMCallResponse[Any]:
+            plan = get_attempt_plan()
+            result = await honcho_llm_call_inner(
+                plan.provider,
+                plan.model,
+                prompt,
+                max_tokens,
+                response_model,
+                json_mode,
+                effective_temperature(temperature),
+                stop_seqs,
+                plan.reasoning_effort,
+                verbosity,
+                plan.thinking_budget_tokens,
+                stream=False,
+                client_override=plan.client,
+                tools=final_call_tools,
+                tool_choice=None,
+                messages=_without_stale_thinking(
+                    conversation_messages, plan, stale_before
+                ),
+                selected_config=plan.selected_config,
+                plan=plan,
+                telemetry=_telemetry_for_iteration(
+                    telemetry, call_number, step_seq=call_number
+                ),
+            )
+            _require_structured_answer(result, response_model, allow_empty=True)
+            return result
+
+        retry_func: Callable[[], Awaitable[HonchoLLMCallResponse[Any]]] = (
+            retry(
+                retry=retry_condition,
+                stop=stop_after_attempt(retry_attempts),
+                wait=wait_exponential(multiplier=1, min=4, max=10),
+                before_sleep=before_retry_callback,
+                reraise=True,
+            )(_retry_call)
+            if enable_retry
+            else _retry_call
+        )
+        retry_step = start_captured_span(
+            "step",
+            _telemetry_for_iteration(telemetry, call_number, step_seq=call_number),
+        )
+        try:
+            retry_response = await retry_func()
+            if retry_response.tool_calls_made:
+                allowed = {t["name"] for t in final_call_tools}
+                set_current_iteration(call_number)
+                first_new = len(all_tool_calls)
+                await _execute_tool_calls(
+                    [
+                        tc
+                        for tc in retry_response.tool_calls_made
+                        if tc["name"] in allowed
+                    ],
+                    tool_executor,
+                    all_tool_calls,
+                )
+                for tc in all_tool_calls[first_new:]:
+                    tc["write_retry"] = True
+        finally:
+            if retry_step is not None:
+                retry_step.end()
+        _emit_agent_iteration(
+            _telemetry_for_iteration(telemetry, call_number, step_seq=call_number),
+            call_number,
+            retry_response,
+        )
+        return retry_response
 
     while iteration < max_tool_iterations:
         step = start_captured_span(
@@ -701,6 +810,14 @@ async def execute_tool_loop(
                     iteration += 1
                     continue
 
+                if write_retry is not None:
+                    # Asked here, once: the loop is ending on the model's own
+                    # answer. A retry round runs after the loop.
+                    retry_nudge = write_retry(all_tool_calls)
+                    if retry_nudge:
+                        ended_response = response
+                        break
+
                 if stream_final:
                     # Stream the answer in hand, as the non-streaming path
                     # returns it. Asking again cost a second full call,
@@ -776,6 +893,30 @@ async def execute_tool_loop(
                 )
 
         iteration += 1
+
+    if ended_response is not None and retry_nudge:
+        # The model ended on its own answer; give it the one write round.
+        if ended_response.message is not None:
+            conversation_messages.append(ended_response.message)
+        retry_response = await _write_retry_round(
+            retry_nudge,
+            iteration + 2,
+            # The round offers a different tool set, which no earlier
+            # thinking block was produced under.
+            len(conversation_messages)
+            if final_call_tools != tools
+            else stale_thinking_before,
+        )
+        retry_response.tool_calls_made = all_tool_calls
+        retry_response.input_tokens += total_input_tokens
+        retry_response.output_tokens += total_output_tokens
+        retry_response.cache_creation_input_tokens += total_cache_creation_tokens
+        retry_response.cache_read_input_tokens += total_cache_read_tokens
+        retry_response.iterations = iteration + 2
+        retry_response.hit_input_token_cap = (
+            retry_response.hit_input_token_cap or hit_input_token_cap
+        )
+        return retry_response
 
     logger.warning(
         f"Tool execution loop reached max iterations ({max_tool_iterations})"
@@ -906,6 +1047,7 @@ async def execute_tool_loop(
             telemetry, synthesis_iteration, step_seq=synthesis_iteration
         ),
     )
+    final_results: list[ToolMessage] = []
     try:
         final_response = await final_call_func()
         if final_call_tools and final_response.tool_calls_made:
@@ -913,7 +1055,7 @@ async def execute_tool_loop(
             # dropped rather than executed past the limit.
             allowed = {t["name"] for t in final_call_tools}
             set_current_iteration(synthesis_iteration)
-            await _execute_tool_calls(
+            final_results, _ = await _execute_tool_calls(
                 [tc for tc in final_response.tool_calls_made if tc["name"] in allowed],
                 tool_executor,
                 all_tool_calls,
@@ -933,8 +1075,43 @@ async def execute_tool_loop(
         final_response,
     )
 
+    retry_tokens = (0, 0, 0, 0)
+    calls_made = iteration + 1
+    if write_retry is not None:
+        # Not asked yet: a loop that ended on the model's own answer returned
+        # above.
+        nudge = write_retry(all_tool_calls)
+        if nudge:
+            # The final call's results are otherwise never shown to the model:
+            # replay its turn with the results of the calls that ran, so the
+            # model sees what went wrong, then give it the one write round.
+            ran_ids = {m.tool_call_id for m in final_results}
+            if final_response.message is not None and ran_ids:
+                conversation_messages.append(
+                    _turn_with_only_calls(final_response.message, ran_ids)
+                )
+                conversation_messages.extend(final_results)
+            retry_response = await _write_retry_round(
+                nudge,
+                synthesis_iteration + 1,
+                # The replayed turn may have lost calls, so no earlier
+                # thinking block matches it anymore.
+                len(conversation_messages),
+            )
+            retry_tokens = (
+                retry_response.input_tokens,
+                retry_response.output_tokens,
+                retry_response.cache_creation_input_tokens,
+                retry_response.cache_read_input_tokens,
+            )
+            calls_made += 1
+
     final_response.tool_calls_made = all_tool_calls
-    final_response.iterations = iteration + 1
+    final_response.iterations = calls_made
+    total_input_tokens += retry_tokens[0]
+    total_output_tokens += retry_tokens[1]
+    total_cache_creation_tokens += retry_tokens[2]
+    total_cache_read_tokens += retry_tokens[3]
     final_response.input_tokens = total_input_tokens + final_response.input_tokens
     final_response.output_tokens = total_output_tokens + final_response.output_tokens
     final_response.cache_creation_input_tokens = (

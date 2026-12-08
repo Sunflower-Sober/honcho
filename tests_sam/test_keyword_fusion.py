@@ -2,7 +2,7 @@
 
 import datetime as dt
 
-from src.crud.hybrid_context import Item, approx_tokens, render, select_items
+from src.crud.hybrid_context import OFF, Item, approx_tokens, render, select_items
 from src.utils import keyword as kw
 
 REF = dt.datetime(2026, 3, 20, tzinfo=dt.UTC)
@@ -57,7 +57,7 @@ def fact(i: str, score: float, said: str, text: str, valid_to: str | None = None
 
 def test_selection_follows_score_and_budget():
     facts = [fact(f"f{i}", 1.0 - i / 10, f"2026-03-0{i + 1}", f"u-1 fact number {i}") for i in range(5)]
-    budget = approx_tokens(render(facts[:2], REF, "u-1")) + 1
+    budget = approx_tokens(render(facts[:2], REF, "u-1", OFF)) + 1  # the selection costs bare lines
     chosen = select_items(facts, [], budget, REF, "u-1")
     assert [c.id for c in chosen] == ["f0", "f1"]
 
@@ -68,7 +68,7 @@ def test_superseded_fact_brings_its_successor_and_renders_as_history():
     other = fact("x", 0.5, "2026-02-01", "u-1 likes running")
     chosen = select_items([old, new, other], [], 1000, REF)
     assert [c.id for c in chosen] == ["old", "new", "x"]
-    out = render(chosen, REF, "u-1")
+    out = render(chosen, REF, "u-1", OFF)
     assert out.splitlines() == [
         "Current facts (date said):",
         "- [2026-02-01, 6 weeks ago] u-1 likes running",

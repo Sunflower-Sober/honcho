@@ -96,6 +96,16 @@ async def search_db(
                 db.info.pop(_SEARCH_DEADLINE, None)
 
 
+def search_time_left_ms(db: Any) -> int | None:
+    """Time a ``search_db`` block has left, in ms (0 = none left). None outside such a
+    block or with the timeout disabled. For a second session that shares the budget."""
+    info: dict[Any, Any] | None = getattr(db, "info", None)
+    deadline = info.get(_SEARCH_DEADLINE) if info is not None else None
+    if deadline is None:
+        return None
+    return max(0, int((deadline - time.monotonic()) * 1000))
+
+
 async def _server_statement_timeout_ms(db: AsyncSession) -> int:
     """The session's ``statement_timeout`` before search sets one, in ms (0 = none)."""
     setting = await db.scalar(

@@ -97,6 +97,78 @@ WORK_LIST_START = (
     + "older memory only where they bear on it."
 )
 
+
+def card_write_retry_nudge(tool_calls: list[dict[str, Any]]) -> str | None:
+    """The message for one more round when this run's card writes saved nothing.
+
+    Returns None when the run made no card write, when any card write saved,
+    or when the last one failed for another reason (a refused edit already
+    tells the model what to fix, and it had rounds left to do it).
+    """
+    card_calls = [
+        tc for tc in tool_calls if tc.get("tool_name") in PEER_CARD_TOOL_NAMES
+    ]
+    if not card_calls:
+        return None
+    if any(_tool_meta(tc).get("peer_card_updated") for tc in card_calls):
+        return None
+    last = card_calls[-1]
+    if not _tool_meta(last).get("peer_card_empty_write"):
+        return None
+    return (
+        f"Your `{last['tool_name']}` call saved nothing, so the card was not "
+        + f"written. It returned:\n{last.get('tool_result')}\n\n"
+        + f"You have one more call. Call `{last['tool_name']}` again now with "
+        + "the entries in the format above."
+    )
+
+
+def _tool_meta(tool_call: dict[str, Any]) -> dict[str, Any]:
+    meta: Any = tool_call.get("tool_result_metadata") or {}
+    return cast(dict[str, Any], meta) if isinstance(meta, dict) else {}
+
+
+def log_empty_card_writes(
+    tool_calls: list[dict[str, Any]],
+    *,
+    specialist: str,
+    observed: str,
+    trigger: str | None,
+) -> int:
+    """Log one countable line per card write that saved nothing; returns the count.
+
+    Fields: the peer (as already logged), the dream trigger, the rejected count,
+    whether the write was the retry round's, and whether the retry round wrote
+    the card (`none` when no retry round ran). No card or message text.
+    """
+    retry_calls = [tc for tc in tool_calls if tc.get("write_retry")]
+    retry_wrote = (
+        "none"
+        if not retry_calls
+        else str(
+            any(_tool_meta(tc).get("peer_card_updated") for tc in retry_calls)
+        ).lower()
+    )
+    count = 0
+    for tc in tool_calls:
+        meta = _tool_meta(tc)
+        if not meta.get("peer_card_empty_write"):
+            continue
+        count += 1
+        logger.info(
+            "peer_card_empty_write specialist=%s observed=%s trigger=%s tool=%s "
+            + "rejected=%d retry=%s retry_wrote_card=%s",
+            specialist,
+            observed,
+            trigger or "none",
+            tc.get("tool_name"),
+            int(meta.get("rejected_count") or 0),
+            str(bool(tc.get("write_retry"))).lower(),
+            retry_wrote,
+        )
+    return count
+
+
 # Tools that only read memory. They are refused during the write window and
 # left out of the final call at the limit.
 SEARCH_TOOL_NAMES = frozenset(
@@ -345,6 +417,11 @@ class BaseSpecialist(ABC):
     # Offer the write tools on the last call even without a budget line, so a
     # run that spends every round reading can still save its result.
     final_write_call: bool = False
+    # Give one more write round when every card write of the run saved nothing
+    # (`card_write_retry_nudge`). For specialists whose job is the card.
+    card_write_retry: bool = False
+    # Why the dream ran (DreamRunEvent.trigger_reason), for the logs.
+    trigger: str | None = None
 
     @abstractmethod
     def get_tools(self, *, peer_card_enabled: bool = True) -> list[dict[str, Any]]:
@@ -666,6 +743,13 @@ The target observee is the peer identified above. When created observations need
                     if budget_enabled or self.final_write_call
                     else None
                 ),
+                write_retry=(
+                    card_write_retry_nudge
+                    if self.card_write_retry
+                    and peer_card_enabled
+                    and (budget_enabled or self.final_write_call)
+                    else None
+                ),
                 messages=messages,
                 telemetry=LLMTelemetryContext(
                     workspace_name=workspace_name,
@@ -719,6 +803,13 @@ The target observee is the peer identified above. When created observations need
             )
 
             log_performance_metrics(f"dreamer_{self.name}", run_id)
+
+            log_empty_card_writes(
+                response.tool_calls_made,
+                specialist=self.name,
+                observed=observed,
+                trigger=self.trigger,
+            )
 
             # count actual observations created/deleted from the
             # ToolResult.metadata that stashed on `all_tool_calls[i]`.
@@ -1207,6 +1298,7 @@ class CardRefreshSpecialist(BaseSpecialist):
     name: str = "card_refresh"
     uses_working_memory: bool = False
     final_write_call: bool = True
+    card_write_retry: bool = True
     peer_card_update_instruction: str = "Change this with `edit_peer_card`. See the PEER CARD section in the system prompt for the allowed entry kinds and rules."
 
     # Low iteration ceiling for this lightweight, single-purpose run.
@@ -1214,8 +1306,17 @@ class CardRefreshSpecialist(BaseSpecialist):
     # A rebuild reads several pages of evidence before writing.
     REBUILD_MAX_ITERATIONS_CEILING: int = 20
 
-    def __init__(self, *, rebuild: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        rebuild: bool = False,
+        ended: list[tuple[str, str]] | None = None,
+        trigger: str | None = None,
+    ) -> None:
         self.rebuild: bool = rebuild
+        self.trigger: str | None = trigger
+        # Facts supersede closed that the card states (crud/card_staleness.py): (ended, replaced by).
+        self.ended: list[tuple[str, str]] = ended or []
         # In rebuild mode the existing card is withheld from the prompt.
         self.inject_peer_card: bool = not rebuild
 
@@ -1296,6 +1397,21 @@ Refresh the peer card and nothing else. You cannot create or delete observations
 {process_section}
 {peer_card_system_section(can_edit=not self.rebuild)}"""
 
+    def _ended_context(self) -> str:
+        """The facts that ended since the card was written, each with what replaced it."""
+        if not self.ended:
+            return ""
+        lines = "\n".join(
+            f"- ENDED: {old}" + (f"\n  REPLACED BY: {new}" if new else "") for old, new in self.ended
+        )
+        return f"""## FACTS THAT ENDED
+
+These facts were true and are no longer: a newer fact replaced each one. The card must not state an ended fact. Remove or replace every card entry that states one, using what replaced it when that is a durable identity marker.
+
+{lines}
+
+"""
+
     def build_user_prompt(
         self,
         observed: str,
@@ -1309,10 +1425,10 @@ Refresh the peer card and nothing else. You cannot create or delete observations
         _ = work_list_shown
         _ = peer_card_enabled
         target_observee_context = self._build_target_observee_context(observed)
-        peer_card_context = self._build_peer_card_context(peer_card)
+        peer_card_context = self._build_peer_card_context(peer_card) + self._ended_context()
 
         if self.rebuild:
-            return f"""{target_observee_context}Rebuild the peer card from scratch.
+            return f"""{target_observee_context}{self._ended_context()}Rebuild the peer card from scratch.
 
 The previous card is not shown and must not be assumed: reconstruct it from the evidence available now. Follow the REBUILD MODE process — session summaries to find candidates, then recent conclusions and searches to confirm them, keeping only entries a current conclusion supports — and call `update_peer_card` once with the complete list.
 

@@ -1895,7 +1895,7 @@ class TestEditPeerCard:
         ctx = make_tool_context()
         await _handle_update_peer_card(ctx, {"content": ["IDENTITY: Name: John"]})
 
-        assert "Nothing to edit" in await _handle_edit_peer_card(ctx, {})
+        assert "Not saved" in await _handle_edit_peer_card(ctx, {})
         assert "No change" in await _handle_edit_peer_card(
             ctx, {"add": ["IDENTITY: name:  JOHN"]}
         )
@@ -1999,7 +1999,7 @@ class TestUpdatePeerCard:
 
         # Now attempt to update with None — should be a no-op
         result = await _handle_update_peer_card(ctx, {"content": None})
-        assert "empty" in str(result).lower()
+        assert "not saved" in str(result).lower()
 
         # Refresh the observer so the identity map picks up the committed update
         await db_session.refresh(peer1)

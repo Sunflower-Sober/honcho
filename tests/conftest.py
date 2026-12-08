@@ -138,6 +138,8 @@ _RUNTIME_MOCK_TEST_BLOCKLIST_PREFIXES = (
     # Pure prompt-rendering tests — string assembly only, no DB needed.
     "tests/deriver/test_prompts.py",
     "tests/utils/test_custom_instructions_prompts.py",
+    # Empty card writes return before any DB work; the specialist run is patched.
+    "tests/dreamer/test_card_write_retry.py",
     # Graph rows to columns to an Arrow stream — no DB needed.
     "tests/utils/test_graph_arrow.py",
     # Pure JWT scope tests — operate on src.security directly, no DB needed.
@@ -161,6 +163,7 @@ _DB_FREE_TEST_PREFIXES = (
     "tests/utils/test_clients.py",
     "tests/crud/test_session_scope_clauses.py",
     "tests/deriver/test_prompts.py",
+    "tests/dreamer/test_card_write_retry.py",
     "tests/utils/test_custom_instructions_prompts.py",
     "tests/utils/test_graph_arrow.py",
     "tests/test_security.py",

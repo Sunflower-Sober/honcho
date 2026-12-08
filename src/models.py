@@ -558,6 +558,18 @@ class Message(Base, TenantPartitioned):
             "peer_name",
             "created_at",
         ),
+        # Newest live messages of one session by time. Recall's recent-window cutoff
+        # reads the newest few per session from it (hybrid_context._recent_cutoff);
+        # without it Postgres walked the global ix_messages_created_at index and a
+        # small workspace read the whole table (revision b9e4d2a7c1f3).
+        Index(
+            "ix_messages_session_created",
+            "tenant_id",
+            "workspace_name",
+            "session_name",
+            "created_at",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
         UniqueConstraint(
             "tenant_id",
             "workspace_name",

@@ -1401,10 +1401,15 @@ class TemporalSettings(HonchoSettings):
     # it under the caller's own timeout, so a recall the caller gave up on stops and
     # frees its connection. Out of time: 504.
     CONTEXT_TIMEOUT_MS: Annotated[int, Field(ge=0, le=600_000)] = 20_000
-    # Supersede runs (a backlog pass or a sweep) working at once across every deriver process;
-    # 0 = no cap. They compete with recall for Postgres. A slot is held for one run (one LLM
-    # call), then given back. A pass that finds every slot taken leaves its rows pending for
-    # the sweep (SWEEP_INTERVAL_SECONDS).
+    # A hybrid recall reads the fact side and the message side at the same time, on two
+    # pooled connections. False: one connection, one side after the other. At most a quarter
+    # of the pool is used for second connections; a recall beyond that reads one side after
+    # the other (hybrid_context._second_connection_cap).
+    CONTEXT_PARALLEL: bool = True
+    # Supersede runs (a backlog pass or a sweep) working at once across every deriver process; 0 =
+    # no cap. They compete with recall for Postgres. A slot is held for one run (one LLM call), then
+    # given back. A pass that finds every slot taken leaves its rows pending for the sweep
+    # (SWEEP_INTERVAL_SECONDS), which runs up to this many collections at once.
     MAX_CONCURRENT_RUNS: Annotated[int, Field(ge=0, le=1000)] = 2
     # Bench only (synthetic data): append one JSON line per supersede run (its new and old facts
     # with text, the closes) and per pass that found the lease busy or no slot, to this file.

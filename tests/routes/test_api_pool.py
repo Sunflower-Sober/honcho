@@ -157,3 +157,21 @@ async def test_hybrid_recall_when_messages_vanish_between_reads(
         embedding=None,
     )
     assert isinstance(out, str)
+
+
+def test_an_unknown_recall_tuning_key_is_a_400_naming_it(
+    client: TestClient, sample_data: tuple[Workspace, Peer]
+) -> None:
+    workspace, peer = sample_data
+    response = client.post(f"/v3/workspaces/{workspace.name}/peers/{peer.name}/context",
+                           json={"recall_tuning": {"plan_clok": True}})
+    assert response.status_code == 400 and "plan_clok" in response.text
+
+
+def test_a_recall_tuning_value_that_is_not_a_flag_is_ignored(
+    client: TestClient, sample_data: tuple[Workspace, Peer]
+) -> None:
+    workspace, peer = sample_data
+    response = client.post(f"/v3/workspaces/{workspace.name}/peers/{peer.name}/context",
+                           json={"recall_tuning": {"plan_clock": "maybe"}})
+    assert response.status_code == 200

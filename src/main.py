@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -265,8 +266,9 @@ app.add_route("/metrics", metrics_endpoint, methods=["GET"])
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint for monitoring and container orchestration."""
-    return {"status": "ok"}
+    """Health check endpoint for monitoring and container orchestration. `commit`: the fork commit
+    this image was built from (HONCHO_COMMIT, set by the deploy), or null where it is not set."""
+    return {"status": "ok", "commit": os.environ.get("HONCHO_COMMIT") or None}
 
 
 # Global exception handlers

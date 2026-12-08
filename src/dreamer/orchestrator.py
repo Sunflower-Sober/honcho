@@ -24,6 +24,7 @@ from nanoid import generate as generate_nanoid
 
 from src import crud
 from src.config import settings
+from src.crud.card_staleness import clear_ended, load_ended
 from src.dependencies import tracked_db
 from src.dreamer.dream_scheduler import (
     WORK_LIST_BACKLOG_KEY,
@@ -510,7 +511,10 @@ async def run_card_refresh_dream(
         trigger_reason=trigger_reason,
     )
     try:
-        specialist = CardRefreshSpecialist(rebuild=rebuild)
+        shown, ended = await load_ended(workspace_name, observer, observed)
+        specialist = CardRefreshSpecialist(
+            rebuild=rebuild, ended=ended, trigger=trigger_reason
+        )
         try:
             specialist_result = await specialist.run(
                 workspace_name=workspace_name,
@@ -530,6 +534,9 @@ async def run_card_refresh_dream(
                 task_name, "card_refresh_result", specialist_result.content, "blob"
             )
             specialist_success = specialist_result.success
+            if specialist_success:
+                # The ended facts were in front of the specialist; later closes stay recorded.
+                await clear_ended(workspace_name, observer, observed, shown)
         except Exception as e:
             # Exception (not BaseException) — CancelledError must propagate so
             # the worker can shut down; the finally still emits the run event.
@@ -623,6 +630,34 @@ def _create_queries_from_surprisal(
             content = content[:200] + "..."
         queries.append(content)
     return queries[:10]  # Limit to 10 queries
+
+
+async def ensure_card(workspace_name: str, *, observer: str, observed: str, run_id: str) -> bool:
+    """Queue a card rebuild when an omni dream left the peer with no card. In an omni dream only
+    deduction can write the card, and only if it chooses to within its 12 tool rounds; its last call
+    offers no tools, so a deduction that spent its rounds on conclusions writes no card at all. The
+    card_refresh dream has the card as its only job and is told to write by its last rounds. Returns
+    whether one was queued; run_card_refresh_dream still skips when cards are off for the workspace."""
+    async with tracked_db("dream.card_check", read_only=True) as db:
+        try:
+            card = await crud.get_peer_card(db, workspace_name, observer=observer, observed=observed)
+        except Exception:
+            logger.warning(f"[{run_id}] Card check after the dream failed", exc_info=True)
+            return False
+    if card:
+        return False
+    logger.info(f"[{run_id}] Omni dream left {observer}/{observed} with no card; queuing a card rebuild")
+    from src.deriver.enqueue import enqueue_dream  # the deriver imports this module
+
+    await enqueue_dream(
+        workspace_name,
+        observer=observer,
+        observed=observed,
+        dream_type=DreamType.CARD_REFRESH,
+        rebuild=True,
+        trigger_reason="omni_left_no_card",
+    )
+    return True
 
 
 @sentry_sdk.trace
@@ -742,6 +777,12 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                             observer=payload.observer,
                             observed=payload.observed,
                         )
+                    await ensure_card(
+                        workspace_name,
+                        observer=payload.observer,
+                        observed=payload.observed,
+                        run_id=result.run_id,
+                    )
 
             case DreamType.CARD_REFRESH:
                 # Card-only refresh: never touches observations and never

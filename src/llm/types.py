@@ -140,6 +140,13 @@ IterationCallback = Callable[[IterationData], None]
 # the model can see how much of its budget is left; None appends nothing.
 BudgetLine = Callable[[int, int], str | None]
 
+# Called with every tool call made so far when the loop is about to end. A
+# returned string buys exactly one more round: it is sent as a user turn after
+# the last results, the model may call only the write tools (`final_call_tools`),
+# and the loop ends after that round. None ends the loop as usual. Asked at
+# most once per loop.
+WriteRetry = Callable[[list[dict[str, Any]]], str | None]
+
 
 class HonchoLLMCallResponse(BaseModel, Generic[T]):
     """Response object for LLM calls.
@@ -337,6 +344,7 @@ __all__ = [
     "HonchoLLMCallResponse",
     "HonchoLLMCallStreamChunk",
     "BudgetLine",
+    "WriteRetry",
     "IterationCallback",
     "IterationData",
     "LLMTelemetryContext",

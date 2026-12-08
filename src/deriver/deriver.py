@@ -223,6 +223,17 @@ async def process_representation_tasks_batch(
         llm_duration,
         "ms",
     )
+    # Token counts of the call that answered (the provider's, not an estimate), so
+    # the compact PERFORMANCE line carries the ingest cost. Earlier failed attempts
+    # of a retried call are not in them.
+    for name, value in (
+        ("input_tokens", response.input_tokens),
+        ("output_tokens", response.output_tokens),
+        ("cache_read_input_tokens", response.cache_read_input_tokens),
+    ):
+        accumulate_metric(
+            f"minimal_deriver_{latest_message.id}_{observed}", name, value, "tokens"
+        )
 
     # Prometheus metrics
     if settings.METRICS.ENABLED:
@@ -308,7 +319,9 @@ async def process_representation_tasks_batch(
                 queue_item_ids=queue_item_ids,
             )
         except Exception:  # noqa: BLE001
-            logger.exception("temporal backlog check failed; running the temporal step now")
+            logger.exception(
+                "temporal backlog check failed; running the temporal step now"
+            )
     if successful_observer_count and not defer:
         for observer in observers:
             try:

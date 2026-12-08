@@ -23,10 +23,20 @@
 >   user's message never appears in a URL or an access log. The uvicorn access log is off.
 > - **`sam/`.** A Docker Compose stack and `config.toml` for running and testing the fork locally,
 >   with the dream schedule stated explicitly. `tests_sam/` holds the fork's own tests.
+> - **Dreams and the card follow supersede.** A dream conclusion built on a fact a new fact
+>   replaces is shown to the supersede judge with it. A close of a fact the peer card states queues
+>   a card refresh that is shown the ended fact and what replaced it (`src/crud/card_staleness.py`).
+>   An omni dream that leaves the peer with no card queues a card rebuild.
 > - **No HNSW index on message embeddings.** Every message search here filters to one user, and
 >   the index made bulk imports slow. A tenant that needs search across many
 >   users' messages needs an index again (a partial or per-workspace one); the downgrade of
 >   migration `f3a7c1e9d2b4` rebuilds the old one.
+>
+> - **Dream timers survive a restart.** Dream timers live in the deriver process. At start the
+>   deriver sets them again from the database with the time each has left
+>   (`DreamScheduler.rearm`, `dream_due.list_upcoming_dreams`). The scheduler stays `deriver`:
+>   `api` mode moves the dream poll, the reconciler and stale-claim cleanup into the API, which
+>   runs with CPU only during requests in production.
 
 
 ![Static Badge](https://img.shields.io/badge/Server-3.8.0-blue)

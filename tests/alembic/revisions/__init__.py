@@ -33,6 +33,7 @@ from . import (
     test_b7d2e4f19c03_add_collection_explicit_counters,
     test_b7d2f4a81c39_add_queue_item_batches_aggregate,
     test_b8d2f4a6c9e1_index_session_peers_by_peer,
+    test_b9e4d2a7c1f3_index_messages_session_created,
     test_b765d82110bd_change_metamessages_to_user_level_with_,
     test_b8183c5ffb48_codify_document_level_and_times_derived,
     test_baa22cad81e2_standardize_constraint_names,
@@ -53,6 +54,8 @@ from . import (
 )
 
 __all__ = [
+    "test_f3a7c1e9d2b4_drop_message_embedding_hnsw",
+    "test_b9e4d2a7c1f3_index_messages_session_created",
     "test_d8c4f6a2b901_add_primitive_tombstones",
     "test_d4b8e2f7a913_tenant_scope_message_text_indexes",
     "test_c7d3e9a1f5b2_page_message_text_matches",

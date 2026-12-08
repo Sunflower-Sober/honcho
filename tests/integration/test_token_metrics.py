@@ -284,6 +284,57 @@ class TestDeriverIngestionMetrics:
             "Ingestion output tokens",
         )
 
+    async def test_ingestion_logs_tokens_on_the_performance_line(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[Workspace, Peer],
+    ):
+        """The compact PERFORMANCE line carries the call's input and output tokens,
+        so the ingest cost can be read from the logs with metrics off."""
+        from src.deriver.deriver import process_representation_tasks_batch
+
+        workspace, peer = sample_data
+        session = await create_test_session_with_peer(db_session, workspace, peer)
+        messages = await create_test_messages(
+            db_session, workspace.name, session.name, peer.name, count=1
+        )
+        mock_response = create_mock_deriver_response(output_tokens=42)
+        mock_response.input_tokens = 1234
+
+        logged: list[tuple[str, list]] = []
+
+        def capture(task_slug, task_name, metrics=None, title="PERFORMANCE"):
+            from src.telemetry.logging import accumulated_metrics
+
+            name = f"{task_slug}_{task_name}"
+            logged.append((name, list(accumulated_metrics.pop(name, []))))
+
+        with (
+            patch(
+                "src.deriver.deriver.honcho_llm_call",
+                new=AsyncMock(return_value=mock_response),
+            ),
+            patch(
+                "src.crud.representation.RepresentationManager.save_representation",
+                new=AsyncMock(),
+            ),
+            patch("src.deriver.deriver.log_performance_metrics", side_effect=capture),
+        ):
+            await process_representation_tasks_batch(
+                messages=messages,
+                message_level_configuration=create_test_configuration(),
+                observers=[peer.name],
+                observed=peer.name,
+                queue_item_message_ids=[m.id for m in messages],
+            )
+
+        deriver = [m for n, m in logged if n.startswith("minimal_deriver_")]
+        assert deriver, logged
+        values = {name: value for name, value, unit in deriver[0] if unit == "tokens"}
+        assert values["input_tokens"] == 1234
+        assert values["output_tokens"] == 42
+        assert values["cache_read_input_tokens"] == 0
+
     async def test_ingestion_tracks_prompt_input_tokens(
         self,
         db_session: AsyncSession,

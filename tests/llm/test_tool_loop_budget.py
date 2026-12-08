@@ -228,3 +228,115 @@ async def test_final_call_tools_cannot_stream() -> None:
         await _run(
             _ScriptedModel([]), stream_final=True, final_call_tools=[_WRITE_TOOL]
         )
+
+
+class _WriteModel(_RecordingModel):
+    """Writes on given turns; records which tools each call offered."""
+
+
+def _empty_write_then(nudge: str | None):
+    """A write_retry that asks for a round once a `write` call has been made."""
+    asked: list[list[str]] = []
+
+    def write_retry(calls: list[dict[str, Any]]) -> str | None:
+        asked.append([c["tool_name"] for c in calls])
+        return nudge if any(c["tool_name"] == "write" for c in calls) else None
+
+    return write_retry, asked
+
+
+async def _run_with_write(
+    model: _ScriptedModel, *, max_tool_iterations: int, **kw: Any
+) -> HonchoLLMCallResponse[Any]:
+    async def executor(name: str, _input: dict[str, Any]) -> str:
+        return "Not saved: held no entries" if name == "write" else "ok"
+
+    with patch.object(tool_loop, "honcho_llm_call_inner", new=model):
+        response = await execute_tool_loop(
+            prompt="hi",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "q"}],
+            tools=[*_TOOLS, _WRITE_TOOL],
+            tool_choice=None,
+            tool_executor=executor,
+            max_tool_iterations=max_tool_iterations,
+            response_model=None,
+            json_mode=False,
+            temperature=None,
+            stop_seqs=None,
+            verbosity=None,
+            enable_retry=False,
+            retry_attempts=1,
+            max_input_tokens=None,
+            get_attempt_plan=_make_plan,
+            before_retry_callback=lambda _r: None,
+            retry_condition=llm_retry_condition(
+                can_fall_back=False, retry_attempts=1, model="test/model"
+            ),
+            final_call_tools=[_WRITE_TOOL],
+            **kw,
+        )
+    assert isinstance(response, HonchoLLMCallResponse)
+    return response
+
+
+@pytest.mark.asyncio
+async def test_write_retry_after_the_final_call_shows_its_result_and_stops() -> None:
+    """The final call's write saved nothing: the model sees that result and the
+    nudge, gets one call with only the write tool, and the loop stops after it
+    even though that write saved nothing too.
+    """
+    write_retry, asked = _empty_write_then("Try the write once more.")
+    model = _WriteModel([["look"], ["look"], ["write"], ["write"], ["write"]])
+    response = await _run_with_write(
+        model, max_tool_iterations=2, write_retry=write_retry
+    )
+
+    assert len(model.seen) == 4  # 2 rounds, the final call, one retry
+    assert len(asked) == 1  # asked once
+    assert model.tools_offered[-1] == ["write"]
+    last = model.seen[-1]
+    assert last[-1] == UserMessage(content="Try the write once more.")
+    # The final call's own result is replayed before the nudge.
+    assert getattr(last[-2], "content", None) == "Not saved: held no entries"
+    calls = response.tool_calls_made
+    assert [c["tool_name"] for c in calls] == ["look", "look", "write", "write"]
+    assert [bool(c.get("write_retry")) for c in calls] == [False, False, False, True]
+    assert response.iterations == 4
+    assert response.input_tokens == 40
+
+
+@pytest.mark.asyncio
+async def test_write_retry_after_the_model_stops_on_its_own() -> None:
+    write_retry, asked = _empty_write_then("Try the write once more.")
+    model = _WriteModel([["write"], [], ["write"], ["look"]])
+    response = await _run_with_write(
+        model, max_tool_iterations=5, write_retry=write_retry
+    )
+
+    assert len(model.seen) == 3
+    assert len(asked) == 1
+    assert model.tools_offered[-1] == ["write"]
+    assert model.seen[-1][-1] == UserMessage(content="Try the write once more.")
+    assert [c.get("write_retry", False) for c in response.tool_calls_made] == [
+        False,
+        True,
+    ]
+    assert response.hit_iteration_limit is False
+
+
+@pytest.mark.asyncio
+async def test_no_retry_round_when_write_retry_returns_none() -> None:
+    write_retry, asked = _empty_write_then(None)
+    model = _WriteModel([["look"], ["look"], ["write"]])
+    await _run_with_write(model, max_tool_iterations=2, write_retry=write_retry)
+    assert len(model.seen) == 3
+    assert len(asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_write_retry_needs_final_call_tools() -> None:
+    from src.exceptions import ValidationException
+
+    with pytest.raises(ValidationException):
+        await _run(_ScriptedModel([]), write_retry=lambda _calls: "again")

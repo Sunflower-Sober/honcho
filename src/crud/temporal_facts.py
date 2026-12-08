@@ -18,8 +18,11 @@ Runs after the deriver saves a batch, per observer collection:
    same edge invalidation per new edge.
 4. In the same transaction: close each old fact (``valid_to`` = the new fact's
    ``valid_from``, ``superseded_by`` = its id) when the old fact started no later than the
-   new one; when the new fact is about an earlier time than the old one, the new fact is
-   the one closed. Then mark the pending rows done (``recorded_at`` set).
+   new one. The new fact is the one closed instead (by the earliest-said such old fact) when
+   it is about an earlier time than the old one (history), or when the old fact was said
+   after it (it arrived late, or waited after a failed run): a later-said fact is never
+   closed by an earlier-said one. A new fact closed this way still closes the old facts said
+   before it. Then mark the pending rows done (``recorded_at`` set).
 
 The deriver runs this once per peer's backlog, not after every batch (``more_work_pending``): while
 representation work for the same observed peer that was queued after this batch waits for a batch
@@ -100,6 +103,11 @@ KEYWORD_MAX_DISTANCE = 0.6
 COPY_MAX_DISTANCE = 0.15
 COPY_LOOKUP = 20
 COPY_EXTRA = 4
+# Dream conclusions (deductive, inductive) built on a chosen candidate join the candidates, at
+# most CHILD_EXTRA per row: "keeps sobriety through the holidays" rests on "sober since May" and
+# goes stale with it, but its wording is rarely near the new fact's.
+CHILD_EXTRA = 4
+DREAM_LEVELS = ("deductive", "inductive")
 POOL_CHUNK = 10_000  # pool rows per read in the candidate lookup (memory bound)
 
 
@@ -616,6 +624,32 @@ async def _candidates(
                 per_new[i].append(cid)
                 content, rec, vf = meta[cid]
                 old_by_id.setdefault(cid, old_of(cid, content, rec, vf))
+
+    # Children: the dreamer's conclusions drawn from a chosen candidate (document_sources). They
+    # are judged with the same prompt and guards as any old fact.
+    chosen_all = sorted({c for ids in per_new for c in ids})
+    if chosen_all:
+        S = models.DocumentSource
+        kids: dict[str, list[tuple[str, str, dt.datetime, dt.datetime | None]]] = {}
+        for src_id, cid, content, rec, vf in (await db.execute(
+            select(S.source_id, d.id, d.content, d.recorded_at, d.valid_from)
+            .join(d, (d.tenant_id == S.tenant_id) & (d.id == S.derived_id))
+            .where(S.tenant_id == tenant, S.workspace_name == workspace_name, S.source_id.in_(chosen_all),
+                   *pool(), d.recorded_at.isnot(None), d.level.in_(DREAM_LEVELS))
+            .order_by(d.recorded_at.desc(), d.id)
+        )).all():
+            kids.setdefault(src_id, []).append((cid, content, rec, vf))
+        for i, p in enumerate(pending):
+            added = 0
+            for parent in list(per_new[i]):
+                for cid, content, rec, vf in kids.get(parent, []):
+                    if added >= CHILD_EXTRA:
+                        break
+                    if cid in per_new[i] or cid == p.id or not allowed(p.id, cid):
+                        continue
+                    per_new[i].append(cid)
+                    old_by_id.setdefault(cid, old_of(cid, content, rec, vf))
+                    added += 1
     return per_new
 
 
@@ -969,8 +1003,14 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
             select(D.id).where(D.tenant_id == tenant, D.workspace_name == workspace_name, live,
                                D.id.in_([p.id for p in pending]))
         )).all()} if pending else set()
-        # closed id -> closer id, for this run's closes (the cycle backstop below)
-        closer_of: dict[str, str] = {}
+        # Every pair first passes the run guards. The OLD list is shared by the whole run, so the
+        # judge can pair a NEW row with a pending row of this run it was never a candidate for:
+        # itself (dropped), or a row after it in the run's order. A backwards pair swaps roles,
+        # so the later row is NEW, and then the unchanged time rule decides which of the two is
+        # closed: both directions of a pair reduce to one ordered pair and one decision.
+        # history=True: the new row is the one closed (_closes_new: it is about a time before the
+        # old one was said, "I lived in Leeds three years ago" after "I live in York", or the
+        # candidate was said after it); otherwise the old fact is closed by the new one.
         # A correction the judge marks ("actually three years ago" after "moved to Leeds two years
         # ago") is about an earlier time than the value it corrects, so the time rule alone reads it
         # as history and the wrong value would close it. The mark turns such a pair into a normal
@@ -990,12 +1030,8 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
         lex = await word_lexemes(db, (w for new, old, corrected in closes if corrected
                                       for t in (new.source, new.new_content or new.content, old.content)
                                       for w in words_of(t)))
+        decided: list[tuple[bool, Pending, Old]] = []
         for new, old, corrected in closes:
-            # The OLD list is shared by the whole run, so the judge can pair a NEW row with a
-            # pending row of this run it was never a candidate for: itself (dropped), or a row
-            # after it in the run's order. A backwards pair swaps roles, so the later row is
-            # NEW, and then the unchanged time rules below decide which of the two is closed:
-            # both directions of a pair reduce to one ordered pair and one decision.
             if old.id == new.id:
                 result.self_pairs += 1
                 continue
@@ -1003,24 +1039,46 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
                 new, old = pending_by_id[old.id], Old(new.id, new.new_content or new.content,
                                                       new.said_at, new.valid_from)
                 corrected = False
-            if new.closed_by is not None or new.id not in still:
+            if new.id not in still:
                 continue
             history = _closes_new(new, old)
             if history and corrected and correction_honoured(new, old, old_vec.get(old.id), lex, result):
                 history = False
+            decided.append((history, new, old))
+        # Among the valid closes of one row, the earliest-said closer wins, whatever the model's
+        # order: the closer is the new fact for a normal close and the old one for history. A row
+        # gets at most one closer, and a new row closed as history still closes the old facts said
+        # before it. Before each close, the cycle backstop skips it if the closer's chain of this
+        # run's closes leads back to the row.
+        # One exception: a history close by a fact said before the row ("lived in Leeds 2019-20"
+        # after "lives in York") goes after every other close, so a correction of the row ("actually
+        # Leeds 2018-20") closes it instead. A closer said after the row is newer and keeps its turn.
+        def turn(d: tuple[bool, Pending, Old]) -> tuple[bool, dt.datetime, str, str]:
+            history, new, old = d
+            if not history:
+                return (False, _utc(new.said_at), new.id, old.id)
+            return (_utc(old.said_at) <= _utc(new.said_at), _utc(old.said_at), old.id, new.id)
+
+        decided.sort(key=turn)
+        closer_of: dict[str, str] = {}  # closed id -> closer id, for this run's closes
+        for history, new, old in decided:
+            closed_id, closer_id = (new.id, old.id) if history else (old.id, new.id)
+            if closed_id in closer_of:
+                continue
+            if _leads_back(closer_of, closer_id, closed_id):
+                result.cycles_skipped += 1
+                continue
             if history:
-                # The new fact is about a time before the old one was even said ("I lived
-                # in Leeds three years ago" after "I live in York"), or the candidate was said
-                # after the new row (it arrived later, or the row waited after a failed run):
-                # the new row is the one closed, never the candidate.
-                if _leads_back(closer_of, old.id, new.id):
-                    result.cycles_skipped += 1
+                # Only a closer that is still live (locked until the commit; the row loop checks
+                # it again): one deleted while the call ran must not take the row from its other
+                # closers.
+                if await db.scalar(
+                    select(D.id).where(D.tenant_id == tenant, D.workspace_name == workspace_name, D.id == old.id,
+                                       live).with_for_update()
+                ) is None:
                     continue
                 new.closed_by = old
                 closer_of[new.id] = old.id
-                continue
-            if _leads_back(closer_of, new.id, old.id):
-                result.cycles_skipped += 1
                 continue
             old_from = _utc(old.valid_from)
             # The old fact stopped when the new one started, but never later than when
@@ -1028,7 +1086,9 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
             # date) and never before the old fact began.
             ended = min(new.valid_from, new.said_at)
             if ended < old_from:
-                ended = new.said_at
+                # Never before the old fact's own start: a plan said on day 1 for day 31 and
+                # replaced on day 10 ends where it would have begun (as the self-close does).
+                ended = max(new.said_at, old_from)
             closed = await db.execute(
                 update(D)
                 .where(D.tenant_id == tenant, D.workspace_name == workspace_name, D.id == old.id,
@@ -1058,8 +1118,11 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
                                    live).with_for_update()
             ) is not None
             if older is not None and older_ok:
+                # Never before the row's own start: a plan said before the fact that replaced it
+                # ("moves to Hull next month", then "moved to Leeds") ends where it would begin.
+                ended_at = max(_utc(older.valid_from), _utc(p.valid_from))
                 self_closed = await db.execute(update(D).where(*cond, D.valid_to.is_(None))
-                                               .values(**values, valid_to=older.valid_from, superseded_by=older.id))
+                                               .values(**values, valid_to=ended_at, superseded_by=older.id))
                 if self_closed.rowcount:
                     result.closed += 1
                     result.closes.append((p.id, older.id))
@@ -1138,6 +1201,10 @@ async def apply_temporal_backlog(workspace_name: str, *, observer: str, observed
             await release_lease(workspace_name, observer, observed, lease)
         if total.failed or total.no_slot or not await _has_pending(workspace_name, observer, observed):
             break
+    if total.closes:
+        from src.crud.card_staleness import mark_card_stale
+
+        await mark_card_stale(workspace_name, observer, observed, total.closes)
     debug_log("pass", workspace=workspace_name, observed=observed, busy=total.busy, no_slot=total.no_slot,
               failed=total.failed, processed=total.processed, closed=total.closed, closes=total.closes)
     return total
@@ -1200,34 +1267,61 @@ async def _sweep_backoff(workspace_name: str, observer: str, observed: str, fail
     logger.warning("temporal sweep: %s/%s/%s failed; next sweep in %.0f s", workspace_name, observer, observed, wait)
 
 
+# Collections one sweep runs at once with no slot cap (TEMPORAL_MAX_CONCURRENT_RUNS = 0).
+SWEEP_WIDTH_UNCAPPED = 8
+
+
+def sweep_width() -> int:
+    """Collections one sweep runs at once: as many as there are run slots, so the slots a pass
+    left free (it found none and left its rows here) are used again within one sweep."""
+    return settings.TEMPORAL.MAX_CONCURRENT_RUNS or SWEEP_WIDTH_UNCAPPED
+
+
+async def _sweep_one(tenant: str, ws: str, observer: str, observed: str) -> bool:
+    """The step for one swept collection, under its tenant and lease. True when it ran (not
+    busy and not out of slots)."""
+    token = tenant_context.set(tenant)
+    try:
+        ran = False
+        failed = True
+        other_worker = False
+        try:
+            r = await apply_temporal_backlog(ws, observer=observer, observed=observed)
+            # Busy, no slot or a lost lease: another worker's run, neither a failure nor a
+            # success here, so the backoff stays as it is.
+            other_worker = r.busy or r.no_slot or r.lease_lost
+            ran = not (r.busy or r.no_slot)
+            failed = r.failed and not r.lease_lost
+            logger.info("temporal sweep: %s/%s/%s %d processed%s", ws, observer, observed, r.processed,
+                        " (failed)" if failed else " (no slot)" if r.no_slot else "")
+        except Exception:
+            logger.exception("temporal sweep failed for %s/%s/%s", ws, observer, observed)
+        if not other_worker:
+            try:
+                await _sweep_backoff(ws, observer, observed, failed)
+            except Exception:  # one collection's error must not end the pass
+                logger.exception("temporal sweep backoff failed for %s/%s/%s", ws, observer, observed)
+        return ran
+    finally:
+        tenant_context.reset(token)
+
+
 async def sweep_pending(limit: int = 20) -> int:
     """Run the step for collections that nobody is running it for (see collections_to_sweep).
-    Returns how many collections it ran. Each runs under its own tenant and lease."""
-    ran = 0
-    for tenant, ws, observer, observed in await collections_to_sweep(limit):
-        token = tenant_context.set(tenant)
-        try:
-            failed = True
-            other_worker = False
-            try:
-                r = await apply_temporal_backlog(ws, observer=observer, observed=observed)
-                # Busy, no slot or a lost lease: another worker's run, neither a failure nor a
-                # success here, so the backoff stays as it is.
-                other_worker = r.busy or r.no_slot or r.lease_lost
-                ran += not (r.busy or r.no_slot)
-                failed = r.failed and not r.lease_lost
-                logger.info("temporal sweep: %s/%s/%s %d processed%s", ws, observer, observed, r.processed,
-                            " (failed)" if failed else " (no slot)" if r.no_slot else "")
-            except Exception:
-                logger.exception("temporal sweep failed for %s/%s/%s", ws, observer, observed)
-            if not other_worker:
-                try:
-                    await _sweep_backoff(ws, observer, observed, failed)
-                except Exception:  # one collection's error must not end the pass
-                    logger.exception("temporal sweep backoff failed for %s/%s/%s", ws, observer, observed)
-        finally:
-            tenant_context.reset(token)
-    return ran
+    Returns how many collections it ran. Each runs under its own tenant and lease.
+
+    Up to sweep_width() collections run at once, each taking run slots as usual. One after another,
+    a sweep used at most one slot: passes that found every slot taken left their rows here, waiting
+    for one collection at a time. The slot cap still bounds the runs across every process."""
+    todo = await collections_to_sweep(limit)
+    gate = asyncio.Semaphore(sweep_width())
+
+    async def one(row: tuple[str, str, str, str]) -> bool:
+        async with gate:
+            return await _sweep_one(*row)
+
+    # Each task gets a copy of this context, so its tenant_context.set stays its own.
+    return sum(await asyncio.gather(*(one(row) for row in todo)))
 
 
 def _like_escape(s: str) -> str:

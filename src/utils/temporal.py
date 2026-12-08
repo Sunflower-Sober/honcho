@@ -182,6 +182,118 @@ def anchor(text: str, ref: dt.datetime | dt.date) -> tuple[str, dt.date | None]:
     return "".join(out), spans[0].date
 
 
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+# Month names as written in a date: capitalised or all capitals, full or a three-letter (Sept)
+# abbreviation. Lower case "may" and "march" are ordinary words ("day 30 may be the hardest").
+_MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December"]
+_MONTH_RE = "(" + "|".join(
+    alt for full in _MONTH_NAMES
+    for alt in dict.fromkeys([full, full.upper(), full[:3], full[:3].upper(), *(["Sept"] if full == "September" else [])])
+) + ")"
+_DAY = r"(?:[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?"
+# Not a measure ("March 10 km") and not "May be"/"May have".
+_NOT_MEASURE = r"(?![.,]?\d)(?!\s*(?:km|k|mi|miles?|kg|kgs|lbs?|mg|ml|g|%|percent|minutes?|mins?|hours?|hrs?|days?|weeks?|times?|pounds?|euros?|dollars?)\b)"
+_ABS_DATE = re.compile(
+    rf"(?<![\w-])(?:(?P<iso>\d{{4}}-\d{{2}}-\d{{2}})"
+    rf"|{_MONTH_RE.replace('(', '(?P<m1>', 1)}\.?\s+(?P<d1>{_DAY}){_NOT_MEASURE}(?:,?\s+(?P<y1>\d{{4}}))?"
+    rf"|(?P<d2>{_DAY})\s+(?:of\s+)?{_MONTH_RE.replace('(', '(?P<m2>', 1)}\.?(?!\s+(?:be|have|not)\b)(?:,?\s+(?P<y2>\d{{4}}))?)(?![\w-])"
+)
+def absolute_dates(text: str, ref: dt.datetime | dt.date) -> list[dt.date]:
+    """Absolute dates written in ``text`` ("December 31, 2025", "31 Dec", "2025-12-31"), in
+    order. The deriver writes absolute dates, which ``resolve`` (relative phrases only) does
+    not read. A date without a year is left out: the deriver writes the year (worked out from
+    the message time and the tense) on every date that has one, and a date without one is
+    recurring (a birthday) or from before that rule. ``ref`` is unused and kept for callers."""
+    del ref
+    out: list[dt.date] = []
+    for m in _ABS_DATE.finditer(text or ""):
+        try:
+            if m.group("iso"):
+                out.append(dt.date.fromisoformat(m.group("iso")))
+                continue
+            mon = _MONTHS[(m.group("m1") or m.group("m2"))[:3].lower()]
+            day = int(re.sub(r"\D", "", m.group("d1") or m.group("d2")))
+            year = m.group("y1") or m.group("y2")
+            if year:
+                out.append(dt.date(int(year), mon, day))
+        except ValueError:
+            continue
+    return out
+
+
+def fact_date(text: str, said: dt.datetime | dt.date) -> dt.date | None:
+    """The date a fact is about, when it is not the day it was said: the first absolute date in
+    the text that differs from that day, else None."""
+    said_d = said.date() if isinstance(said, dt.datetime) else said
+    return next((d for d in absolute_dates(text, said_d) if d != said_d), None)
+
+
+@dataclass(frozen=True)
+class Span:
+    """When a fact is about, as precisely as it was said: a day, a week, a month, a year, an
+    approximate day ("3 weeks ago"), or a duration that runs up to the day said ("3 weeks
+    sober": precision "since"). ``start`` and ``end`` are inclusive."""
+
+    start: dt.date
+    end: dt.date
+    precision: str  # day | week | month | year | approximate | since
+    unit: str = "day"  # the unit an approximate span was said in: day, week, month or year
+    vague: str = ""  # a vague count ("a few", "a couple of"): the span is that many days before the day said
+
+
+_ANCHOR_LABEL = re.compile(r"\s*\((?:on |since |week of )?\d{4}(?:-\d{2}){0,2}\)")
+_PERIOD = re.compile(r"\b(last|next)\s+(week|month|year)\b", re.I)
+_AGO_UNIT = re.compile(r"\b(day|week|month|year)s?\s+ago\b", re.I)
+# A vague count is approximate whatever the unit: "a few days ago" names no day.
+_VAGUE = re.compile(r"\b(a couple of|couple of|a few|few|several)\b", re.I)
+
+
+def _span_of(r: Resolved, said: dt.date) -> Span:
+    if r.kind == "since":
+        return Span(r.date, r.date, "since")
+    period = _PERIOD.fullmatch(r.phrase)
+    if period:
+        unit = period.group(2).lower()
+        if unit == "week":
+            return Span(r.date, r.date + dt.timedelta(days=6), "week")
+        if unit == "month":
+            return Span(r.date, r.date.replace(day=_days_in_month(r.date.year, r.date.month)), "month")
+        return Span(r.date, dt.date(r.date.year, 12, 31), "year")
+    ago = _AGO_UNIT.search(r.phrase)
+    vague = _VAGUE.search(r.phrase)
+    if ago and vague and ago.group(1).lower() == "day":
+        word = vague.group(1).lower()
+        word = word if word.startswith("a ") or word == "several" else f"a {word}"
+        return Span(r.date, said - dt.timedelta(days=1), "approximate", "day", word)
+    if ago and ago.group(1).lower() != "day":
+        return Span(r.date, r.date, "approximate", ago.group(1).lower())
+    return Span(r.date, r.date, "day")
+
+
+def time_span(text: str, said: dt.date) -> Span | None:
+    """The span a fact is about, worked out again at read time from its text and the day it
+    was said (in the user's zone when known), with the resolver ``anchor`` uses at write time,
+    so facts stored before spans existed read the same way. The first relative phrase that
+    names another day than the day said wins, else the first absolute date with a year."""
+    spans = resolve(text, said)
+    for r in spans:
+        span = _span_of(r, said)
+        if span.precision == "since" or (span.start, span.end) != (said, said):
+            return span
+    # The label anchor() wrote after a phrase at write time ("tonight (2026-03-20)") is that
+    # phrase's date in UTC-day terms, not an absolute date the peer gave: leave it out.
+    bare, pos = [], 0
+    for r in spans:
+        bare.append(text[pos:r.end])
+        label = _ANCHOR_LABEL.match(text, r.end)
+        pos = label.end() if label else r.end
+    bare.append(text[pos:])
+    d = fact_date("".join(bare), said)
+    return Span(d, d, "day") if d else None
+
+
 _HISTORY_CUE = re.compile(
     r"\b(when did|when was|when were|how long|since when|before|used to|earlier|previous(ly)?|"
     r"originally|first time|last time|at first|back then|changed|anymore|any more|no longer|"

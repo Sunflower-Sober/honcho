@@ -23,20 +23,24 @@ filter can return fewer rows than asked); the scan covers only one person's rows
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Text, cast, func, literal, or_, select, text
+from sqlalchemy import Text, cast, func, literal, or_, select, text, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
 from src.crud.lifecycle import live_document_row, live_message_row
+from src.db import api_max_overflow, api_pool_size
+from src.exceptions import SearchTimeoutError, ValidationException
 from src.utils import keyword as kw
-from src.utils.search import BoundedSession, search_db
+from src.utils import temporal
+from src.utils.search import BoundedSession, search_db, search_time_left_ms
 from src.utils.temporal import asks_about_past
 
 logger = logging.getLogger(__name__)
@@ -85,6 +89,62 @@ class Item:
     valid_to: dt.datetime | None = None
     superseded_by: str | None = None
     cited_by: frozenset[str] = frozenset()  # messages: facts that cite this message
+    valid_from: dt.datetime | None = None
+
+
+@dataclass(frozen=True)
+class TimeTuning:
+    """How recall shows time. Default: all three on; a request's recall_tuning can turn each one
+    off, and all off (OFF) renders no date notes. Facts stored before the deriver wrote years carry
+    no year, so few lines get a date note.
+
+    - ``latest_label``: "Latest known facts" in place of "Current facts", which no store can
+      promise; each line already shows its age.
+    - ``plan_clock``: a fact whose date was still ahead when it was said (a plan) and has
+      passed at the reference time goes to its own section, "outcome unknown", so the reader
+      asks how it went instead of treating it as upcoming.
+    - ``event_days``: a fact whose date differs from the day it was said shows that date and
+      how many days ago it was (the reader gets the number, not two dates to subtract).
+    - ``no_history_cue``: closed facts always count half; the word list (``asks_about_past``)
+      fires on common words such as "before" and "ago".
+    """
+
+    latest_label: bool = True
+    plan_clock: bool = True
+    event_days: bool = True
+    no_history_cue: bool = False
+
+    @classmethod
+    def parse(cls, raw: dict[str, Any] | None) -> TimeTuning:
+        """Known keys with a true or false value ("false", 0 and "off" are false). An unknown
+        key is a 400 naming it, so a knob meant for another branch fails loudly; a value that
+        is not a flag is logged and the key keeps its default."""
+        unknown = sorted(set(raw or {}) - set(cls.__dataclass_fields__))
+        if unknown:
+            raise ValidationException(f"unknown recall_tuning keys: {unknown}", status_code=400)
+        values: dict[str, bool] = {}
+        for k, v in (raw or {}).items():
+            flag = _flag(v)
+            if flag is None:
+                logger.warning("Ignoring recall_tuning %s=%r", k, v)
+                continue
+            values[k] = flag
+        return cls(**values)
+
+
+def _flag(v: Any) -> bool | None:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int | float):
+        return bool(v)
+    if isinstance(v, str):
+        return {"true": True, "1": True, "yes": True, "on": True,
+                "false": False, "0": False, "no": False, "off": False}.get(v.strip().lower())
+    return None
+
+
+NO_TUNING = TimeTuning()  # the default rendering
+OFF = TimeTuning(latest_label=False, plan_clock=False, event_days=False, no_history_cue=False)
 
 
 def approx_tokens(text_: str) -> int:
@@ -102,8 +162,20 @@ def _aware(t: dt.datetime | None) -> dt.datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=dt.UTC)
 
 
+def zone_known(ref: dt.datetime) -> bool:
+    """Whether ``ref`` carries the user's own UTC offset. The fork stores no time zone, so the
+    caller's ``reference_time`` offset is the only source; UTC (or none) reads as unknown."""
+    off = ref.utcoffset()
+    return off is not None and off != dt.timedelta(0)
+
+
+def local_day(t: dt.datetime, ref: dt.datetime) -> dt.date:
+    """The calendar day of ``t`` in ``ref``'s zone (the user's, when the caller sent it)."""
+    return t.astimezone(ref.tzinfo).date()
+
+
 def age(then: dt.datetime, ref: dt.datetime) -> str:
-    days = (ref.date() - then.date()).days
+    days = (ref.date() - local_day(then, ref)).days
     if days < 0:
         return "ahead"
     if days == 0:
@@ -263,31 +335,74 @@ async def _recent_cutoff(
     db: AsyncSession, workspace_name: str, observed: str, ref: dt.datetime, skip: int
 ) -> dt.datetime | None:
     """Time of the ``skip``-th newest message (any author) in the peer's sessions at
-    ``ref``: messages from then on are the client's recent window."""
+    ``ref``: messages from then on are the client's recent window.
+
+    Each of the peer's sessions gives its own newest ``skip`` messages from
+    ix_messages_session_created (a lateral join), and the ``skip``-th newest of those is the cutoff.
+    Ordering the workspace's rows by created_at directly made Postgres walk the global
+    ix_messages_created_at index and filter by workspace afterwards: a workspace with fewer than
+    ``skip`` messages then read the whole table. The sessions come from the sessions table with an
+    EXISTS on the peer's messages, so a long-lived user costs one index probe per session, not one
+    row per message."""
     if skip <= 0:
         return None
-    M = models.Message
+    M, S = models.Message, models.Session
+    tenant = models.scoped_tenant_id()
+    authored = (
+        select(M.id)
+        .where(
+            M.tenant_id == tenant,
+            M.workspace_name == workspace_name,
+            M.peer_name == observed,
+            M.session_name == S.name,
+        )
+        .exists()
+    )
     sessions = (
-        select(M.session_name)
-        .where(M.tenant_id == models.scoped_tenant_id(), M.workspace_name == workspace_name, M.peer_name == observed)
-        .distinct()
-        .scalar_subquery()
+        select(S.name.label("session_name"))
+        .where(S.tenant_id == tenant, S.workspace_name == workspace_name, authored)
+        .subquery()
+    )
+    newest = (
+        select(M.created_at)
+        .where(
+            M.tenant_id == tenant,
+            M.workspace_name == workspace_name,
+            M.session_name == sessions.c.session_name,
+            M.created_at <= ref,
+            M.deleted_at.is_(None),
+        )
+        .order_by(M.created_at.desc())
+        .limit(skip)
+        .lateral()
     )
     return _aware(
         await db.scalar(
-            select(M.created_at)
-            .where(
-                M.tenant_id == models.scoped_tenant_id(),
-                M.workspace_name == workspace_name,
-                M.session_name.in_(sessions),
-                M.created_at <= ref,
-                M.deleted_at.is_(None),
-            )
-            .order_by(M.created_at.desc())
+            select(newest.c.created_at)
+            .select_from(sessions.join(newest, true()))
+            .order_by(newest.c.created_at.desc())
             .offset(skip - 1)
             .limit(1)
         )
     )
+
+
+def fact_said_at(D: Any = models.Document) -> Any:
+    """SQL: when the peer said the fact. ``recorded_at`` once supersede has run. Before that
+    (``recorded_at`` NULL, waiting for a run slot or the sweep) the time of the newest message it
+    cites, which is what supersede will set (temporal_facts._said_at); only a fact with no cited
+    message falls back to ``created_at``. With ``created_at`` alone, a fact waiting after a bulk
+    ingest showed the ingest date and sorted as the newest fact."""
+    C, M = models.ConclusionSourceMessage, models.Message
+    cited = (
+        select(func.max(M.created_at))
+        .select_from(C)
+        .join(M, (M.tenant_id == C.tenant_id) & (M.public_id == C.message_id))
+        .where(C.tenant_id == D.tenant_id, C.conclusion_id == D.id)
+        .correlate(D)
+        .scalar_subquery()
+    )
+    return func.coalesce(D.recorded_at, cited, D.created_at)
 
 
 async def _fact_candidates(
@@ -302,7 +417,7 @@ async def _fact_candidates(
     word_lex: dict[str, str],
 ) -> dict[str, float]:
     D = models.Document
-    said = func.coalesce(D.recorded_at, D.created_at)
+    said = fact_said_at(D)
     where = [
         D.tenant_id == models.scoped_tenant_id(),
         D.workspace_name == workspace_name,
@@ -372,6 +487,57 @@ async def _message_candidates(
     return fuse(vector, bm25, fuzzy_order)
 
 
+# Recalls of this process that hold a second connection now (the message side).
+_second_connections = 0
+
+
+def _second_connection_cap() -> int:
+    """How many recalls of this process may hold a second connection at once: a quarter of
+    the pool (7 of the default 30).
+
+    Without a cap, 16 recalls at once asked for 32 connections of 30, and recalls failed on the
+    pool's 5 s wait. With the cap the API's 20 requests at once use 27 at most. No pool (POOL_CLASS
+    null): no cap."""
+    if settings.DB.POOL_CLASS == "null":
+        return 1_000_000
+    return (api_pool_size() + api_max_overflow()) // 4
+
+
+def _take_second_connection() -> bool:
+    """Count one more second connection if the cap allows it. False: read both sides on the
+    first connection, one after the other. Pair with ``_free_second_connection``."""
+    global _second_connections
+    if _second_connections >= _second_connection_cap():
+        return False
+    _second_connections += 1
+    return True
+
+
+def _free_second_connection(_task: object = None) -> None:
+    global _second_connections
+    _second_connections -= 1
+
+
+async def _message_side(
+    budget_ms: int | None,
+    workspace_name: str,
+    observed: str,
+    embedding: list[float] | None,
+    ref: dt.datetime,
+    skip: int,
+    lexemes: list[str],
+    word_lex: dict[str, str],
+) -> dict[str, float]:
+    """The recent-window cutoff and the message candidates on their own connection.
+    ``budget_ms`` is the time the recall has left (None: the timeout is disabled)."""
+    if budget_ms is not None and budget_ms <= 0:
+        raise SearchTimeoutError()
+    async with search_db("peers.context.hybrid.messages", budget_ms=budget_ms or 0) as raw_db:
+        db = cast_session(BoundedSession(raw_db))
+        cutoff = await _recent_cutoff(db, workspace_name, observed, ref, skip)
+        return await _message_candidates(db, workspace_name, observed, embedding, ref, cutoff, lexemes, word_lex)
+
+
 async def hybrid_peer_context(
     workspace_name: str,
     *,
@@ -382,11 +548,13 @@ async def hybrid_peer_context(
     reference_time: dt.datetime | None = None,
     max_tokens: int | None = None,
     skip_recent_messages: int | None = None,
+    tuning: dict[str, Any] | None = None,
 ) -> str:
     """The rendered memories for ``query``: see the module docstring."""
+    tt = TimeTuning.parse(tuning)
     budget = max_tokens or settings.TEMPORAL.DEFAULT_MAX_TOKENS
     skip = settings.TEMPORAL.SKIP_RECENT_MESSAGES if skip_recent_messages is None else skip_recent_messages
-    past = asks_about_past(query)
+    past = False if tt.no_history_cue else asks_about_past(query)
     # One time budget for the whole recall (TEMPORAL.CONTEXT_TIMEOUT_MS), enforced by
     # Postgres: every statement is capped at the time the recall has left. A recall the
     # caller has given up on then stops and gives its pooled connection back, instead of
@@ -396,38 +564,62 @@ async def hybrid_peer_context(
         ref = _aware(reference_time) or await _reference_time(db, workspace_name, observed)
         words = kw.query_words(query)
         lexemes, word_lex = await _lexemes(db, query, words)
-        fact_scores = await _fact_candidates(
-            db, workspace_name, observer, observed, query, embedding, ref, lexemes, word_lex
-        )
-        cutoff = await _recent_cutoff(db, workspace_name, observed, ref, skip)
-        msg_scores = await _message_candidates(
-            db, workspace_name, observed, embedding, ref, cutoff, lexemes, word_lex
-        )
+        # The message side does not depend on the fact side, so it runs at the same time on a
+        # second connection with the time this recall has left. Both sides read all of the
+        # person's rows and stored vectors; when those pages are not in memory the reads are
+        # most of a slow recall, and two connections read them side by side. Same statements,
+        # same results. TEMPORAL_CONTEXT_PARALLEL=false runs them one after the other, and so
+        # does a recall that finds the second connections all taken (_second_connection_cap).
+        message_side = None
+        if settings.TEMPORAL.CONTEXT_PARALLEL and _take_second_connection():
+            message_side = asyncio.create_task(
+                _message_side(
+                    search_time_left_ms(raw_db), workspace_name, observed, embedding, ref, skip, lexemes, word_lex
+                )
+            )
+            # A done callback runs however the task ends, also when it is cancelled before it starts.
+            message_side.add_done_callback(_free_second_connection)
+        try:
+            fact_scores = await _fact_candidates(
+                db, workspace_name, observer, observed, query, embedding, ref, lexemes, word_lex
+            )
+            if message_side is not None:
+                msg_scores = await message_side
+            else:
+                cutoff = await _recent_cutoff(db, workspace_name, observed, ref, skip)
+                msg_scores = await _message_candidates(
+                    db, workspace_name, observed, embedding, ref, cutoff, lexemes, word_lex
+                )
+        except BaseException:
+            if message_side is not None and not message_side.done():
+                message_side.cancel()
+                await asyncio.gather(message_side, return_exceptions=True)
+            raise
 
         D = models.Document
         fact_ids = kw.ranked(fact_scores)[:150]
         facts: dict[str, Item] = {}
         if fact_ids:
             rows = await db.execute(
-                select(D.id, D.content, D.recorded_at, D.created_at, D.valid_to, D.superseded_by).where(
+                select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
                     D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(fact_ids)
                 )
             )
-            for rid, content, recorded_at, created_at, valid_to, sup in rows.all():
-                facts[rid] = Item("fact", rid, content, _aware(recorded_at or created_at), fact_scores[rid],
-                                  _aware(valid_to), sup)
+            for rid, content, said_at, valid_to, sup, valid_from in rows.all():
+                facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid],
+                                  _aware(valid_to), sup, valid_from=_aware(valid_from))
             # A superseded fact is shown with its successor, so the reader sees what replaced it.
             missing = [f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts]
             if missing:
                 rows = await db.execute(
-                    select(D.id, D.content, D.recorded_at, D.created_at, D.valid_to, D.superseded_by).where(
+                    select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
                         D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
                         D.id.in_(missing), D.deleted_at.is_(None),
                     )
                 )
-                for rid, content, recorded_at, created_at, valid_to, sup in rows.all():
-                    facts[rid] = Item("fact", rid, content, _aware(recorded_at or created_at), 0.0,
-                                      _aware(valid_to), sup)
+                for rid, content, said_at, valid_to, sup, valid_from in rows.all():
+                    facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
+                                      _aware(valid_to), sup, valid_from=_aware(valid_from))
 
         M = models.Message
         msg_ids = kw.ranked(msg_scores)[:100]
@@ -457,41 +649,134 @@ async def hybrid_peer_context(
     for f in facts.values():
         if f.valid_to is not None and not past:
             f.score *= SUPERSEDED_WEIGHT
-    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, observed)
-    return render(chosen, ref, observed)
+    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, observed, tt)
+    return render_within(chosen, ref, observed, tt, budget)
 
 
-def _line(item: Item, ref: dt.datetime) -> str:
-    d = item.said_at.date().isoformat()
+def _span(item: Item, ref: dt.datetime) -> temporal.Span | None:
+    """The span a fact is about (``temporal.time_span``), from its text and the day it was
+    said in the user's zone. The stored ``valid_from`` is the write-time resolver's one day in
+    UTC terms: it stays for supersede and is not used here."""
+    if item.kind != "fact":
+        return None
+    return temporal.time_span(item.text, local_day(item.said_at, ref))
+
+
+def _today(ref: dt.datetime) -> dt.date:
+    """The last day sure to have passed for the user at ``ref``: today in their zone when the
+    caller sent it, else the UTC day before, since their day may still be the UTC day before."""
+    return ref.date() if zone_known(ref) else ref.date() - dt.timedelta(days=1)
+
+
+def _is_plan(span: temporal.Span | None, item: Item, ref: dt.datetime) -> bool:
+    return (span is not None and span.precision != "since"
+            and span.start > local_day(item.said_at, ref))
+
+
+def _is_passed_plan(item: Item, ref: dt.datetime) -> bool:
+    """A current fact whose span was ahead when it was said and has ENDED at ``ref``: a plan
+    for today, or for this month while the month runs, may still happen."""
+    span = _span(item, ref)
+    return item.valid_to is None and _is_plan(span, item, ref) and span is not None and span.end < _today(ref)
+
+
+def _days(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
+def _label(span: temporal.Span) -> str:
+    if span.precision == "week":
+        return f"the week of {span.start.isoformat()}"
+    if span.precision == "month":
+        return span.start.strftime("%B %Y")
+    if span.precision == "year":
+        return str(span.start.year)
+    if span.precision == "approximate":
+        if span.vague:  # no invented day: "a few days before 30 Dec 2026"
+            said = span.end + dt.timedelta(days=1)
+            return f"{span.vague} days before {said.day} {said.strftime('%b %Y')}"
+        if span.unit == "year":
+            return f"around {span.start.year}"
+        if span.unit == "month":
+            return f"around {span.start.strftime('%B %Y')}"
+        if span.unit == "week":
+            monday = span.start - dt.timedelta(days=span.start.weekday())
+            return f"around the week of {monday.isoformat()}"
+        return f"around {span.start.isoformat()}"
+    return span.start.isoformat()
+
+
+def _note(item: Item, ref: dt.datetime, tt: TimeTuning) -> str:
+    """The time note after a current fact. Exact-day wording (a day count) only for a day."""
+    span = _span(item, ref)
+    if span is None:
+        return ""
+    said = local_day(item.said_at, ref)
+    if span.precision == "since":
+        return f" (as of {said.isoformat()})" if tt.event_days else ""
+    day = span.precision == "day"
+    if _is_plan(span, item, ref):
+        if not tt.plan_clock:
+            return ""
+        if span.end < _today(ref):
+            ago = f", {_days((ref.date() - span.end).days)} ago" if day else ""
+            return f" (planned for {_label(span)}{ago}; outcome unknown)"
+        if day and span.start > ref.date():
+            return f" (planned for {_label(span)}, in {_days((span.start - ref.date()).days)})"
+        return "" if day else f" (planned for {_label(span)})"
+    if tt.event_days and span.end < said:
+        if day:
+            return f" (on {_label(span)}, {_days((ref.date() - span.start).days)} ago)"
+        return f" ({_label(span)})" if span.precision == "approximate" else f" (in {_label(span)})"
+    return ""
+
+
+def _line(item: Item, ref: dt.datetime, tt: TimeTuning = NO_TUNING) -> str:
+    d = local_day(item.said_at, ref).isoformat()
     if item.kind == "message":
         return f'- [{d}, {age(item.said_at, ref)}] "{item.text}"'
     if item.valid_to is not None:
-        return f"- [{d} to {item.valid_to.date().isoformat()}] {item.text}"
-    return f"- [{d}, {age(item.said_at, ref)}] {item.text}"
+        return f"- [{d} to {local_day(item.valid_to, ref).isoformat()}] {item.text}"
+    when = _note(item, ref, tt) if (tt.plan_clock or tt.event_days) else ""
+    return f"- [{d}, {age(item.said_at, ref)}] {item.text}{when}"
 
 
 SECTIONS = (
     ("current", "Current facts (date said):"),
+    ("passed", "Plans whose date has passed, outcome unknown (date said):"),
     ("earlier", "Earlier facts, no longer current (date said to date replaced):"),
     ("message", "Past messages from {peer}:"),
 )
+LATEST_HEADING = "Latest known facts, not confirmed since (date said, how long ago):"
 
 
 SECTION_HEADINGS = dict(SECTIONS)
 
 
-def _section(item: Item) -> str:
+def _heading(key: str, tt: TimeTuning = NO_TUNING) -> str:
+    return LATEST_HEADING if key == "current" and tt.latest_label else SECTION_HEADINGS[key]
+
+
+def _section(item: Item, ref: dt.datetime | None = None, tt: TimeTuning = NO_TUNING) -> str:
     if item.kind == "message":
         return "message"
-    return "earlier" if item.valid_to is not None else "current"
+    if item.valid_to is not None:
+        return "earlier"
+    if tt.plan_clock and ref is not None and _is_passed_plan(item, ref):
+        return "passed"
+    return "current"
 
 
 def select_items(
-    facts: list[Item], messages: list[Item], budget: int, ref: dt.datetime, peer: str = ""
+    facts: list[Item], messages: list[Item], budget: int, ref: dt.datetime, peer: str = "",
+    tt: TimeTuning = NO_TUNING,
 ) -> list[Item]:
     """Items in fused-score order while they fit ``budget`` tokens (section headings
     counted, chars / 4 over the whole text). A kept superseded fact brings its successor
-    along when that fits."""
+    along when that fits. Items are costed as OFF renders them (bare text, no time notes), so
+    the time notes never change which items are kept (render_within then holds the text to
+    the budget). ``tt`` is accepted for callers and not used."""
+    del tt
     by_id = {f.id: f for f in facts}
     pool = sorted([*facts, *messages], key=lambda i: -i.score)
     chosen: list[Item] = []
@@ -501,9 +786,9 @@ def select_items(
 
     def cost(it: Item) -> int:
         """Characters this item adds to the rendered text, its heading included."""
-        sec = _section(it)
-        head = 0 if sec in sections else len(SECTION_HEADINGS[sec].format(peer=peer)) + 1
-        return head + len(_line(it, ref)) + 1
+        sec = _section(it, ref, OFF)
+        head = 0 if sec in sections else len(_heading(sec, OFF).format(peer=peer)) + 1
+        return head + len(_line(it, ref, OFF)) + 1
 
     def take(it: Item) -> bool:
         nonlocal used
@@ -519,7 +804,7 @@ def select_items(
         used += c
         chosen.append(it)
         chosen_ids.add(it.id)
-        sections.add(_section(it))
+        sections.add(_section(it, ref, OFF))
         return True
 
     for it in pool:
@@ -530,12 +815,37 @@ def select_items(
     return chosen
 
 
-def render(items: list[Item], ref: dt.datetime, peer: str) -> str:
+def render(items: list[Item], ref: dt.datetime, peer: str, tt: TimeTuning = NO_TUNING,
+           bare: frozenset[str] = frozenset()) -> str:
+    """Items in sections. An item in ``bare`` renders as OFF does: no time note, and in the
+    section OFF puts it in."""
+    def mode(i: Item) -> TimeTuning:
+        return OFF if i.id in bare else tt
+
     out: list[str] = []
-    for key, heading in SECTIONS:
-        group = sorted((i for i in items if _section(i) == key), key=lambda i: i.said_at)
+    for key, _ in SECTIONS:
+        group = sorted((i for i in items if _section(i, ref, mode(i)) == key), key=lambda i: i.said_at)
         if not group:
             continue
-        out.append(heading.format(peer=peer))
-        out.extend(_line(i, ref) for i in group)
+        out.append(_heading(key, tt).format(peer=peer))
+        out.extend(_line(i, ref, mode(i)) for i in group)
     return "\n".join(out)
+
+
+def render_within(items: list[Item], ref: dt.datetime, peer: str, tt: TimeTuning, budget: int) -> str:
+    """``render``, held to ``budget`` tokens: select_items chose ``items`` at their OFF cost, so
+    the time notes can push the text over. Notes are dropped from the lowest-ranked lines first
+    until it fits; with every line bare and still over (the longer heading), OFF's rendering,
+    which fits by construction, is returned. The set of items never changes."""
+    text = render(items, ref, peer, tt)
+    if approx_tokens(text) <= budget:
+        return text
+    bare: set[str] = set()
+    for it in sorted(items, key=lambda i: (i.score, i.id)):
+        if _line(it, ref, tt) == _line(it, ref, OFF) and _section(it, ref, tt) == _section(it, ref, OFF):
+            continue
+        bare.add(it.id)
+        text = render(items, ref, peer, tt, frozenset(bare))
+        if approx_tokens(text) <= budget:
+            return text
+    return render(items, ref, peer, OFF)

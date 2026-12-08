@@ -56,7 +56,7 @@ class DreamScheduler:
         self,
         work_unit_key: str,
         workspace_name: str,
-        delay_minutes: int,
+        delay_minutes: float,
         dream_type: DreamType,
         *,
         observer: str,
@@ -172,7 +172,7 @@ class DreamScheduler:
         self,
         work_unit_key: str,
         workspace_name: str,
-        delay_minutes: int,
+        delay_minutes: float,
         dream_type: DreamType,
         *,
         observer: str,
@@ -274,6 +274,62 @@ class DreamScheduler:
             documents_since_last_dream_at_schedule=documents_since_last_dream_at_schedule,
             document_threshold=document_threshold,
         )
+
+    async def rearm(self) -> int:
+        """Schedule a timer for every dream that is due, or will be once its peer stays idle
+        (dream_due.list_upcoming_dreams), with the time it has left. Timers live in this
+        process, so a deriver restart cancels them; the deriver calls this at start so the
+        dreams the old process was waiting to run still run. A dream already queued or
+        tried since the peer's newest conclusion is not listed, and enqueue_dream skips a
+        dream already pending, so a re-armed timer never runs a second dream. Returns how
+        many timers it set."""
+        if not settings.DREAM.ENABLED or settings.DERIVER.SCHEDULER == "api":
+            return 0
+        from src.dependencies import service_db
+        from src.dreamer.dream_due import list_upcoming_dreams
+
+        # Cross-tenant read on the service session, like the API scheduler's poll.
+        async with service_db("dream_rearm", read_only=True) as db:
+            upcoming = await list_upcoming_dreams(db)
+        now = datetime.now(UTC)
+        armed = 0
+        for due_dream, due_at in upcoming:
+            # The timer runs under the collection's tenant (schedule_dream's task copies
+            # this context); flag off, the default tenant.
+            token = (
+                tenant_context.set(due_dream.tenant_id)
+                if settings.MULTI_TENANT
+                else None
+            )
+            try:
+                work_unit_key = construct_work_unit_key(
+                    due_dream.workspace_name,
+                    {
+                        "task_type": "dream",
+                        "observer": due_dream.observer,
+                        "observed": due_dream.observed,
+                        "dream_type": due_dream.dream_type.value,
+                    },
+                )
+                if work_unit_key in self.pending_dreams:
+                    continue
+                await self.schedule_dream(
+                    work_unit_key,
+                    due_dream.workspace_name,
+                    max(0.0, (due_at - now).total_seconds() / 60),
+                    due_dream.dream_type,
+                    observer=due_dream.observer,
+                    observed=due_dream.observed,
+                    trigger_reason="document_threshold",
+                    delay_reason="rearm_at_start",
+                )
+                armed += 1
+            finally:
+                if token is not None:
+                    tenant_context.reset(token)
+        if armed:
+            logger.info("Re-armed %d dream timers at start", armed)
+        return armed
 
     async def shutdown(self) -> None:
         """Cancel all pending dreams during shutdown."""

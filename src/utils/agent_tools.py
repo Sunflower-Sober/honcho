@@ -122,6 +122,38 @@ class _NormalizedPeerCardEntries:
         )
 
 
+_PEER_CARD_LINE_FORMAT = (
+    "one entry per string, each starting with `IDENTITY: `, `ATTRIBUTE: `, "
+    + "`RELATIONSHIP: ` or `INSTRUCTION: ` followed by one fact, for example "
+    + '["IDENTITY: Goes by J", "ATTRIBUTE: Works night shifts"]'
+)
+
+
+def _empty_card_write(
+    ctx: "ToolContext", tool: str, rejected_count: int, message: str
+) -> ToolResult:
+    """A card write that saved nothing: tell the model why, and mark it.
+
+    The `peer_card_empty_write` metadata lets the dreamer see that a write was
+    attempted and came to nothing, so it can give the model one more round.
+    """
+    logger.warning(
+        "Peer card %s saved nothing for %s/%s (rejected=%d), keeping existing card",
+        tool,
+        ctx.workspace_name,
+        ctx.observed,
+        rejected_count,
+    )
+    return ToolResult(
+        content=message,
+        metadata={
+            "peer_card_updated": False,
+            "peer_card_empty_write": True,
+            "rejected_count": rejected_count,
+        },
+    )
+
+
 def _as_str_list(raw: Any) -> list[str]:
     """Read a tool argument that should be a list of strings."""
     if raw is None:
@@ -1649,11 +1681,13 @@ async def _handle_update_peer_card(
 
     # Guard against None or empty content — keep the existing peer card.
     if raw_peer_card_content is None:
-        logger.warning(
-            "Peer card update called with None content for %s, keeping existing card",
-            ctx.workspace_name,
+        return _empty_card_write(
+            ctx,
+            "update_peer_card",
+            0,
+            "Not saved: the call had no `content`, so the card is unchanged. "
+            + f"Call `update_peer_card` again with `content` as a list of strings, {_PEER_CARD_LINE_FORMAT}.",
         )
-        return "Peer card content was empty, no update performed."
 
     # Normalize, validate structure, and deduplicate to keep peer cards bounded
     # and on-spec.
@@ -1673,14 +1707,20 @@ async def _handle_update_peer_card(
     # Don't clear the peer card if all content normalized to empty or every
     # entry was structurally invalid.
     if not normalized_peer_card:
-        logger.warning(
-            "Peer card update normalized to empty for %s (rejected=%d), keeping existing card",
-            ctx.workspace_name,
-            rejected_count,
-        )
         if rejected_count:
-            return normalized.rejection_feedback(f"all {rejected_count}")
-        return "Peer card content was empty after normalization, no update performed."
+            message = (
+                "Not saved: no entry was accepted, so the card is unchanged. "
+                + normalized.rejection_feedback(f"all {rejected_count}")
+                + " Call `update_peer_card` again with the corrected entries."
+            )
+        else:
+            message = (
+                "Not saved: `content` held no entries (it was empty, or every "
+                + "string was blank), so the card is unchanged. Call "
+                + "`update_peer_card` again with the complete card in `content` "
+                + f"as a list of strings, {_PEER_CARD_LINE_FORMAT}."
+            )
+        return _empty_card_write(ctx, "update_peer_card", rejected_count, message)
 
     if len(normalized_peer_card) > MAX_PEER_CARD_FACTS:
         logger.warning(
@@ -1770,8 +1810,20 @@ async def _handle_edit_peer_card(
     ]
     if not additions.entries and not removals:
         if additions.rejected_count:
-            return additions.rejection_feedback(f"all {additions.rejected_count}")
-        return "Nothing to edit: pass entries in `add` or `remove`."
+            message = (
+                "Not saved: no entry was accepted, so the card is unchanged. "
+                + additions.rejection_feedback(f"all {additions.rejected_count}")
+                + " Call `edit_peer_card` again with the corrected entries."
+            )
+        else:
+            message = (
+                "Not saved: `add` and `remove` held no entries, so the card is "
+                + "unchanged. Pass `add` as a list of strings, "
+                + f"{_PEER_CARD_LINE_FORMAT}."
+            )
+        return _empty_card_write(
+            ctx, "edit_peer_card", additions.rejected_count, message
+        )
 
     removal_keys = {_peer_card_entry_key(line) for line in removals}
     async with ctx.db_lock, tracked_db("tool.edit_peer_card") as db:
@@ -1928,6 +1980,12 @@ def _record_snippet_evidence(
         _record_message_evidence(ctx, context)
 
 
+def _reads_current_only(ctx: ToolContext) -> bool:
+    """The dreamer reads only current facts: a fact supersede closed is history, and a dream
+    that reads it as current deduces from it or puts it back on the peer card."""
+    return ctx.parent_category == "dream"
+
+
 async def _handle_search_memory(
     ctx: ToolContext, tool_input: dict[str, Any]
 ) -> "str | ToolResult":
@@ -1983,6 +2041,7 @@ async def _handle_search_memory(
             }
             if ctx.session_allowlist is not None
             else None,
+            current_only=_reads_current_only(ctx),
         )
     _record_conclusion_evidence(ctx, documents)
     mem = Representation.from_documents(documents)
@@ -2331,6 +2390,7 @@ async def _handle_get_recent_observations(
             observed=ctx.observed,
             limit=_bounded_int(tool_input.get("limit"), 10, hi=100),
             session_name=ctx.session_name if session_only else None,
+            current_only=_reads_current_only(ctx),
         )
         representation = Representation.from_documents(documents)
     total_count = representation.len()

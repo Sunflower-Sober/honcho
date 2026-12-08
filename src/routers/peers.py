@@ -3,7 +3,7 @@
 import datetime
 import logging
 from contextlib import suppress
-from typing import Literal
+from typing import Any, Literal
 from time import perf_counter
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Response
@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, schemas
 from src.config import settings
-from src.crud.hybrid_context import hybrid_peer_context
+from src.crud.hybrid_context import TimeTuning, hybrid_peer_context
 from src.crud.message import get_peer_session_names
 from src.crud.session import is_peer_in_session
 from src.dependencies import db, read_db, tracked_db
@@ -683,9 +683,14 @@ class PeerContextOptions(BaseModel):
     include_most_frequent: bool = True
     max_conclusions: int | None = Field(None, ge=1, le=100)
     retrieval: Literal["upstream", "hybrid"] | None = None
+    # With the user's own UTC offset (not Z), recall shows days in the user's zone.
     reference_time: datetime.datetime | None = None
     max_tokens: int | None = Field(None, ge=1, le=20000)
     skip_recent_messages: int | None = Field(None, ge=0, le=200)
+    # recall_tuning: knobs for how recalled facts show time (src/crud/hybrid_context.py TimeTuning).
+    # Absent = the default rendering; an unknown key is a 400, a value that is not a flag is logged
+    # and ignored.
+    recall_tuning: dict[str, Any] | None = None
 
 
 async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions") -> schemas.PeerContext:
@@ -708,6 +713,8 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
                 scope_candidates,
                 action="Use the `scope` option on the read routes instead.",
             )
+
+    TimeTuning.parse(o.recall_tuning)  # an unknown key is a 400 on every path, not only hybrid
 
     # If no target specified, get the peer's own context (self-observation)
     observed = o.target if o.target is not None else peer_id
@@ -741,6 +748,7 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
                 reference_time=o.reference_time,
                 max_tokens=o.max_tokens,
                 skip_recent_messages=o.skip_recent_messages,
+                tuning=o.recall_tuning,
             )
 
         # Get the working representation

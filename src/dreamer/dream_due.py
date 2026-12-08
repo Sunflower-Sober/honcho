@@ -74,6 +74,24 @@ async def count_due_dreams(db: AsyncSession) -> int:
 
 async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
     """List collections past the threshold, the idle timeout, the min-hours gate, any earlier attempt, pending representation work, and the session's dream setting."""
+    return [due_dream for due_dream, _ in await _list_dreams(db, upcoming=False)]
+
+
+async def list_upcoming_dreams(db: AsyncSession) -> list[tuple[DueDream, datetime]]:
+    """Each collection whose next dream is due now or will be once the peer stays idle, with
+    the time it is due: the idle timeout after its newest explicit conclusion, or the end of
+    the min-hours gate when that is later. The same checks as list_due_dreams otherwise
+    (threshold or work-list backlog, no attempt since, no pending representation work, a
+    session with dreams on). The deriver re-arms its in-process dream timers from this at
+    start, so a restart does not cancel the dreams the old process was waiting to run."""
+    return await _list_dreams(db, upcoming=True)
+
+
+async def _list_dreams(
+    db: AsyncSession, *, upcoming: bool
+) -> list[tuple[DueDream, datetime]]:
+    """list_due_dreams (``upcoming`` False: idle and past the gate now) or
+    list_upcoming_dreams (``upcoming`` True: also the ones not due yet), with due times."""
     dream_types = [
         DreamType(dream_type)
         for dream_type in settings.DREAM.ENABLED_TYPES
@@ -83,7 +101,10 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
         return []
 
     now = datetime.now(UTC)
-    idle_cutoff = now - timedelta(minutes=settings.DREAM.IDLE_TIMEOUT_MINUTES)
+    idle = timedelta(minutes=settings.DREAM.IDLE_TIMEOUT_MINUTES)
+    idle_cutoff = now - idle
+    # Upcoming dreams are not idle yet: any time up to now passes this filter.
+    newest_cutoff = now if upcoming else idle_cutoff
     rows = (
         await db.execute(
             select(
@@ -99,7 +120,7 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
                     and_(
                         literal_column(f"({models.DREAM_DOCUMENTS_SINCE_SQL})")
                         >= settings.DREAM.DOCUMENT_THRESHOLD,
-                        models.Collection.newest_explicit_at <= idle_cutoff,
+                        models.Collection.newest_explicit_at <= newest_cutoff,
                     ),
                     # Any documents that were selected but not used in the last dream
                     literal_column(models.DREAM_BACKLOG_SQL) > literal_column("0"),
@@ -112,6 +133,7 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
     # is still behind, its last completed dream: an attempt after that time
     # means the dream is already queued or was tried.
     candidates: dict[str, tuple[DueDream, datetime]] = {}
+    due_at: dict[str, datetime] = {}
 
     for row in rows:
         workspace_name = cast(str, row[0])
@@ -139,12 +161,23 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
         ):
             continue
 
-        if newest_created_at is None or newest_created_at > idle_cutoff:
+        if newest_created_at is None or newest_created_at > newest_cutoff:
             continue
 
         last_dream_at = cast("str | None", dream_metadata.get("last_dream_at"))
-        if last_dream_at and _within_min_hours_gate(last_dream_at, now):
+        if (
+            not upcoming
+            and last_dream_at
+            and _within_min_hours_gate(last_dream_at, now)
+        ):
             continue
+        last_dream_time = _parse_last_dream_at(last_dream_at) if last_dream_at else None
+        gate_ends = (
+            last_dream_time + timedelta(hours=settings.DREAM.MIN_HOURS_BETWEEN_DREAMS)
+            if last_dream_time is not None
+            else newest_created_at
+        )
+        pair_due_at = max(newest_created_at + idle, gate_ends)
 
         for dream_type in dream_types:
             work_unit_key = construct_work_unit_key(
@@ -157,6 +190,7 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
                 },
                 tenant_id=tenant_id,
             )
+            due_at[work_unit_key] = pair_due_at
             candidates[work_unit_key] = (
                 DueDream(
                     workspace_name=workspace_name,
@@ -211,7 +245,7 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
     }
 
     unattempted = [
-        due_dream
+        (work_unit_key, due_dream)
         for work_unit_key, (due_dream, newest_created_at) in candidates.items()
         if (
             work_unit_key not in newest_attempts
@@ -225,10 +259,12 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
     if not unattempted:
         return []
 
-    newest_sessions = await _newest_session_names(db, unattempted)
+    newest_sessions = await _newest_session_names(
+        db, [due_dream for _, due_dream in unattempted]
+    )
     with_sessions = [
-        due_dream._replace(session_name=session_name)
-        for due_dream in unattempted
+        (work_unit_key, due_dream._replace(session_name=session_name))
+        for work_unit_key, due_dream in unattempted
         if (
             session_name := newest_sessions.get(
                 (
@@ -244,7 +280,15 @@ async def list_due_dreams(db: AsyncSession) -> list[DueDream]:
     if not with_sessions:
         return []
 
-    return await _filter_dreams_enabled(db, with_sessions)
+    enabled = await _filter_dreams_enabled(
+        db, [due_dream for _, due_dream in with_sessions]
+    )
+    enabled_set = set(enabled)
+    return [
+        (due_dream, due_at[work_unit_key])
+        for work_unit_key, due_dream in with_sessions
+        if due_dream in enabled_set
+    ]
 
 
 async def _newest_session_names(
