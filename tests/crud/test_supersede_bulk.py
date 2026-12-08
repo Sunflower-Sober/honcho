@@ -138,3 +138,59 @@ async def test_recall_renders_a_waiting_fact_with_its_message_date(db_session: A
                                        embedding=None, skip_recent_messages=0)
     line = next(ln for ln in out.splitlines() if "synthetic waiting fact" in ln)
     assert line.startswith(f"- [{said:%Y-%m-%d},"), line  # e.g. "- [2026-11-06, today] ..."
+
+
+async def _uncited_waiting_fact(db: AsyncSession, message_created_at: str | None) -> tuple[str, str]:
+    """A collection with one fact still waiting for supersede that cites no message (a dream
+    conclusion, or a deriver fact the model gave no source for), with the given
+    ``message_created_at`` in its metadata. Returns (ws, fact id)."""
+    ws = str(generate_nanoid())
+    db.add(models.Workspace(name=ws))
+    await db.flush()
+    db.add(models.Peer(name="u", workspace_name=ws))
+    db.add(models.Session(name="chat", workspace_name=ws))
+    await db.flush()
+    db.add(models.Collection(workspace_name=ws, observer="u", observed="u"))
+    meta = {"message_created_at": message_created_at} if message_created_at is not None else {}
+    fact = models.Document(workspace_name=ws, observer="u", observed="u", session_name="chat",
+                           content="synthetic uncited waiting fact", level="explicit", internal_metadata=meta)
+    db.add(fact)
+    await db.commit()
+    return ws, fact.id
+
+
+@pytest.mark.asyncio
+async def test_uncited_waiting_fact_takes_its_metadata_message_time(db_session: AsyncSession):
+    """Before supersede runs, recall dates an uncited fact as supersede will (temporal_facts._said_at):
+    by its metadata message time, not the ingest time, so an old fact ingested today is not "today"."""
+    said = (dt.datetime.now(dt.UTC) - dt.timedelta(days=400)).replace(microsecond=0)
+    ws, fid = await _uncited_waiting_fact(db_session, said.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    D = models.Document
+    got = await db_session.scalar(select(hc.fact_said_at(D)).where(D.id == fid))
+    assert got == said
+    row = (await db_session.execute(select(D.internal_metadata, D.created_at).where(D.id == fid))).one()
+    assert T._said_at(None, row[0]) == said  # the same time supersede will store
+    out = await hc.hybrid_peer_context(ws, observer="u", observed="u", query="synthetic uncited waiting fact",
+                                       embedding=None, skip_recent_messages=0)
+    line = next(ln for ln in out.splitlines() if "synthetic uncited waiting fact" in ln)
+    assert "today" not in line.split("]")[0], line
+
+
+@pytest.mark.parametrize("raw", ["not a date", "2025-13", "", None])
+@pytest.mark.asyncio
+async def test_uncited_waiting_fact_with_no_usable_metadata_time_has_no_said_time(
+    db_session: AsyncSession, raw: str | None
+):
+    """No real time: the said time is NULL (recall shows "date unknown"), never the ingest time.
+    Supersede marks it processed and it stays unknown."""
+    ws, fid = await _uncited_waiting_fact(db_session, raw)
+    D = models.Document
+    assert await db_session.scalar(select(hc.fact_said_at(D)).where(D.id == fid)) is None
+    out = await hc.hybrid_peer_context(ws, observer="u", observed="u", query="synthetic uncited waiting fact",
+                                       embedding=None, skip_recent_messages=0)
+    line = next(ln for ln in out.splitlines() if "synthetic uncited waiting fact" in ln)
+    assert line.startswith("- [date unknown]"), line
+    await T.apply_temporal_backlog(ws, observer="u", observed="u")
+    rec, said = (await db_session.execute(select(D.recorded_at, hc.fact_said_at(D)).where(D.id == fid))).one()
+    await db_session.commit()
+    assert rec is not None and said is None

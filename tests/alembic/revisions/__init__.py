@@ -39,6 +39,7 @@ from . import (
     test_baa22cad81e2_standardize_constraint_names,
     test_bb6fb3a7a643_add_message_seq_in_session_column,
     test_c4d8e2f6a1b3_add_conclusion_source_messages_table,
+    test_c4e7a1d9b3f6_stored_content_tsvector,
     test_c4e8a2b91d57_queue_workspace_reconciler_check,
     test_c7d3e9a1f5b2_page_message_text_matches,
     test_c3828084f472_add_indexes_for_messages_and_,
@@ -56,6 +57,7 @@ from . import (
 __all__ = [
     "test_f3a7c1e9d2b4_drop_message_embedding_hnsw",
     "test_b9e4d2a7c1f3_index_messages_session_created",
+    "test_c4e7a1d9b3f6_stored_content_tsvector",
     "test_d8c4f6a2b901_add_primitive_tombstones",
     "test_d4b8e2f7a913_tenant_scope_message_text_indexes",
     "test_c7d3e9a1f5b2_page_message_text_matches",

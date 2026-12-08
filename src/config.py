@@ -892,6 +892,10 @@ class EmbeddingSettings(HonchoSettings):
     # saturated, message creation skips the fast path entirely and the
     # reconciler embeds on its next cycle. 0 disables the fast path.
     MAX_PENDING_EMBED_TASKS: Annotated[int, Field(default=50, ge=0)] = 50
+    # The API makes one embedding call before it takes traffic (src/startup/embedding_warmup.py).
+    # Off by default upstream; sam/config.toml turns it on.
+    WARM_ON_STARTUP: bool = False
+    WARM_TIMEOUT_S: Annotated[float, Field(default=60.0, gt=0)] = 60.0
 
     @model_validator(mode="before")
     @classmethod

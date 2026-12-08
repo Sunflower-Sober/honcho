@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from nanoid import generate as generate_nanoid
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -2375,6 +2375,13 @@ class TestPgvectorCandidateEquivalence:
         observed_peer, session_a, _session_b = await self._setup(
             db_session, test_workspace, test_peer
         )
+        # Both queries are HNSW scans that filter after the index: with the
+        # default ef_search (40), rows other tests left in the index (deleted
+        # rows stay in it until vacuum) can fill the 40 and push a near match
+        # out of one query but not the other. The test compares the two queries'
+        # filters and mapping, not the index's recall: make the scan exhaustive
+        # for this transaction (nothing below commits).
+        await db_session.execute(text("SET LOCAL hnsw.ef_search = 1000"))
 
         def incoming(
             axis: int, level: DocumentLevel, session: str | None

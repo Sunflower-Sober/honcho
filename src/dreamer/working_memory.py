@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, ValidationError
 from src import crud
 from src.config import settings
 from src.dependencies import tracked_db
+from src.utils.said_time import UNKNOWN_LABEL, said_at
 from src.utils.tokens import estimate_tokens
 from src.utils.types import ToolResult
 
@@ -162,7 +163,8 @@ class WorkItem:
 
     @property
     def shown_date(self) -> str:
-        return (self.stated_at or self.created_at).date().isoformat()
+        # The said time only (said_time): never the insertion time.
+        return self.stated_at.date().isoformat() if self.stated_at else UNKNOWN_LABEL
 
 
 @dataclass(frozen=True)
@@ -259,8 +261,9 @@ async def load_dream_state(
                     id=doc.id,
                     content=doc.content,
                     created_at=doc.created_at,
-                    stated_at=_parse_iso(
-                        doc.internal_metadata.get("message_created_at")
+                    stated_at=said_at(
+                        recorded_at=getattr(doc, "recorded_at", None),
+                        metadata=doc.internal_metadata,
                     ),
                 )
             )

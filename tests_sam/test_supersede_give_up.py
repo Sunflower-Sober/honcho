@@ -1,12 +1,12 @@
 """A conclusion whose supersede run failed MAX_ATTEMPTS times is marked done without a check:
 each one is logged at WARNING with its ids and reason, and counted by reason."""
 
-import asyncio
 import logging
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from src.config import settings
 from src.crud import temporal_facts as T
 from src.telemetry.prometheus.metrics import temporal_supersede_given_up_counter
 
@@ -26,7 +26,7 @@ def _validation_error() -> ValidationError:
 def test_failure_reason():
     assert T.failure_reason(_validation_error()) == "json_invalid"
     assert T.failure_reason(TimeoutError()) == "timeout"
-    assert T.failure_reason(asyncio.TimeoutError()) == "timeout"
+    assert T.failure_reason(TimeoutError()) == "timeout"
     assert T.failure_reason(httpx.ReadTimeout("t")) == "timeout"
     req = httpx.Request("POST", "https://x")
     assert T.failure_reason(httpx.HTTPStatusError("500", request=req, response=httpx.Response(500, request=req))) == "http"
@@ -42,9 +42,12 @@ def test_failure_reason():
 
 
 def _count(reason: str) -> float:
+    """This process's namespace only: tests/telemetry/test_metric_zero_init.py creates children
+    of the same counter under other namespaces, at 0, and the first match was one of those."""
     for metric in temporal_supersede_given_up_counter.collect():
         for s in metric.samples:
-            if s.name.endswith("_total") and s.labels.get("reason") == reason:
+            if (s.name.endswith("_total") and s.labels.get("reason") == reason
+                    and s.labels.get("namespace") == settings.METRICS.NAMESPACE):
                 return s.value
     return 0.0
 

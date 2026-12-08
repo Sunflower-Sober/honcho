@@ -46,6 +46,18 @@ T = TypeVar("T")
 
 
 _SEARCH_DEADLINE = "search_deadline"
+# The statement_timeout now set on the session's transaction, in seconds. Postgres starts
+# it again for every statement, so a statement started now may run this long: while
+# now + this is no later than the search's deadline, BoundedSession sends no set_config.
+_ARMED_S = "search_armed_s"
+# A BoundedSession sets statement_timeout this much below the time left, so its next
+# statements, for up to this long, need no set_config of their own and are still capped
+# at no more than the time left. A tenth of the budget at most.
+ARM_SLACK_MS = 1000
+
+# The server's own statement_timeout (role, database or server setting), in ms: read once
+# per process. None until read.
+_server_timeout_ms: int | None = None
 
 
 @asynccontextmanager
@@ -81,11 +93,11 @@ async def search_db(
             budget_ms = settings.DB.SEARCH_STATEMENT_TIMEOUT_MS
         try:
             if budget_ms:
-                server_ms = await _server_statement_timeout_ms(db)
+                server_ms = await _server_statement_timeout_once(db)
                 if server_ms:
                     budget_ms = min(budget_ms, server_ms)
                 db.info[_SEARCH_DEADLINE] = time.monotonic() + budget_ms / 1000
-                await bound_search_statement(db)
+                await _arm(db, slack=True)
             yield db
         except DBAPIError as e:
             if isinstance(e.orig, QueryCanceled):
@@ -94,6 +106,7 @@ async def search_db(
         finally:
             if budget_ms:
                 db.info.pop(_SEARCH_DEADLINE, None)
+                db.info.pop(_ARMED_S, None)
 
 
 def search_time_left_ms(db: Any) -> int | None:
@@ -114,6 +127,37 @@ async def _server_statement_timeout_ms(db: AsyncSession) -> int:
     return int(setting or 0)
 
 
+async def _server_statement_timeout_once(db: AsyncSession) -> int:
+    """``_server_statement_timeout_ms``, read on the first search of the process and kept:
+    it is the role's, database's or server's setting, the same for every pooled
+    connection, so reading it on every search was one round trip for nothing."""
+    global _server_timeout_ms
+    if _server_timeout_ms is None:
+        _server_timeout_ms = await _server_statement_timeout_ms(db)
+    return _server_timeout_ms
+
+
+async def _arm(db: AsyncSession, *, slack: bool) -> None:
+    """Set statement_timeout to the time the search has left (less the slack, when
+    ``slack``), and note when it runs out.
+
+    Raises:
+        SearchTimeoutError: The search has no time left.
+    """
+    deadline: float = db.info[_SEARCH_DEADLINE]
+    now = time.monotonic()
+    remaining_ms = int((deadline - now) * 1000)
+    if remaining_ms <= 0:
+        raise SearchTimeoutError()
+    cap_ms = remaining_ms
+    if slack:
+        margin = min(ARM_SLACK_MS, remaining_ms // 10)
+        if remaining_ms - margin > 0:
+            cap_ms = remaining_ms - margin
+    await db.execute(select(func.set_config("statement_timeout", f"{cap_ms}ms", True)))
+    db.info[_ARMED_S] = cap_ms / 1000
+
+
 async def bound_search_statement(db: AsyncSession) -> None:
     """Cap the next statement of a ``search_db`` block at the search's remaining time.
 
@@ -123,31 +167,51 @@ async def bound_search_statement(db: AsyncSession) -> None:
         SearchTimeoutError: The search has no time left.
     """
     info: dict[Any, Any] | None = getattr(db, "info", None)
+    if info is None or info.get(_SEARCH_DEADLINE) is None:
+        return
+    await _arm(db, slack=False)
+
+
+async def _bound_if_needed(db: AsyncSession) -> None:
+    """``bound_search_statement`` for a BoundedSession: skipped while the statement_timeout
+    already set, counted from now, ends no later than the search's deadline. A statement
+    started now is then capped at no more than the time left, the same rule, without a
+    set_config round trip in front of every statement.
+
+    Raises:
+        SearchTimeoutError: The search has no time left.
+    """
+    info: dict[Any, Any] | None = getattr(db, "info", None)
     deadline = info.get(_SEARCH_DEADLINE) if info is not None else None
     if deadline is None:
         return
-    remaining_ms = int((deadline - time.monotonic()) * 1000)
-    if remaining_ms <= 0:
+    now = time.monotonic()
+    if now >= deadline:
         raise SearchTimeoutError()
-    await db.execute(
-        select(func.set_config("statement_timeout", f"{remaining_ms}ms", True))
-    )
+    armed_s = info.get(_ARMED_S) if info is not None else None
+    if armed_s is not None and now + armed_s <= deadline:
+        return
+    await _arm(db, slack=True)
 
 
 class BoundedSession:
-    """A ``search_db`` session whose every ``execute`` and ``scalar`` is first capped at the
-    time the whole search has left (bound_search_statement). For code that runs many
-    statements, so none of them can run past the budget. Other attributes pass through."""
+    """A ``search_db`` session whose every ``execute`` and ``scalar`` is capped at the
+    time the whole search has left. For code that runs many statements, so none of them
+    can run past the budget. Other attributes pass through.
+
+    The cap is set ARM_SLACK_MS below the time left, so the statements of the next
+    ARM_SLACK_MS share one set_config (``_bound_if_needed``); before, each statement had
+    its own, half of a recall's round trips."""
 
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
     async def execute(self, *args: Any, **kwargs: Any) -> Any:
-        await bound_search_statement(self._db)
+        await _bound_if_needed(self._db)
         return await self._db.execute(*args, **kwargs)
 
     async def scalar(self, *args: Any, **kwargs: Any) -> Any:
-        await bound_search_statement(self._db)
+        await _bound_if_needed(self._db)
         return await self._db.scalar(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:

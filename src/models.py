@@ -24,11 +24,12 @@ from sqlalchemy import (
     event,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT, TSVECTOR
 from sqlalchemy.orm import (
     Mapped,
     MappedColumn,
     ORMExecuteState,
+    deferred,
     mapped_column,
     relationship,
     with_loader_criteria,
@@ -502,6 +503,10 @@ class Message(Base, TenantPartitioned):
     # We have since assigned all of these messages to a default session.
     session_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     content: Mapped[str] = mapped_column(TEXT)
+    # to_tsvector('english', content), filled by the trigger trg_<table>_content_tsv on
+    # every insert and content update (revision c4e7a1d9b3f6). Recall reads it instead of
+    # parsing every row again. Deferred: a plain row load does not fetch it.
+    content_tsv: Mapped[str | None] = deferred(mapped_column(TSVECTOR, nullable=True))
     h_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, default=dict, server_default=text("'{}'::jsonb")
     )
@@ -855,6 +860,10 @@ class Document(Base, TenantPartitioned):
         "internal_metadata", JSONB, default=dict, server_default=text("'{}'::jsonb")
     )
     content: Mapped[str] = mapped_column(TEXT)
+    # to_tsvector('english', content), filled by the trigger trg_<table>_content_tsv on
+    # every insert and content update (revision c4e7a1d9b3f6). Recall reads it instead of
+    # parsing every row again. Deferred: a plain row load does not fetch it.
+    content_tsv: Mapped[str | None] = deferred(mapped_column(TSVECTOR, nullable=True))
     level: Mapped[DocumentLevel] = mapped_column(
         TEXT, nullable=False, server_default="explicit"
     )

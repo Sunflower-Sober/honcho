@@ -14,7 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, schemas
 from src.config import settings
-from src.crud.hybrid_context import TimeTuning, hybrid_peer_context
+from src.crud.hybrid_context import (
+    TimeTuning,
+    hybrid_peer_context,
+    overview_peer_context,
+)
 from src.crud.message import get_peer_session_names
 from src.crud.session import is_peer_in_session
 from src.dependencies import db, read_db, tracked_db
@@ -748,6 +752,17 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
                 reference_time=o.reference_time,
                 max_tokens=o.max_tokens,
                 skip_recent_messages=o.skip_recent_messages,
+                tuning=o.recall_tuning,
+            )
+        elif mode == "hybrid":
+            # No query: an overview of what is known, in the same dated sections as a recall; no
+            # embedding call.
+            representation_text = await overview_peer_context(
+                workspace_id,
+                observer=peer_id,
+                observed=observed,
+                reference_time=o.reference_time,
+                max_tokens=o.max_tokens,
                 tuning=o.recall_tuning,
             )
 

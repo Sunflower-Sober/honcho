@@ -109,7 +109,8 @@ async def test_brief_includes_the_work_list(monkeypatch: pytest.MonkeyPatch):
             WorkItem(
                 id="n1",
                 content="moved to Lisbon",
-                created_at=datetime.datetime(2026, 10, 1, tzinfo=datetime.UTC),
+                created_at=datetime.datetime(2026, 12, 1, tzinfo=datetime.UTC),
+                stated_at=datetime.datetime(2026, 10, 1, tzinfo=datetime.UTC),
             )
         ],
         remaining=0,

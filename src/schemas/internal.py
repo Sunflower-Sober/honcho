@@ -38,8 +38,9 @@ class DocumentMetadata(BaseModel):
     message_ids: list[int] = Field(
         description="The ID range(s) of the messages that this document was derived from. Acts as a link to the primary source of the document. Note that as a document gets deduplicated, additional ranges will be added, because the same document could be derived from completely separate message ranges."
     )
-    message_created_at: str = Field(
-        description="The timestamp of the message that this document was derived from. Note that this is not the same as the created_at timestamp of the document. This timestamp is usually only saved with second-level precision."
+    message_created_at: str | None = Field(
+        default=None,
+        description="The timestamp of the message that this document was derived from (for a dream conclusion, its premises' said time). Note that this is not the same as the created_at timestamp of the document. None when no real time exists: never the write time (said_time). This timestamp is usually only saved with second-level precision.",
     )
     source_ids: list[str] | None = Field(
         default=None,

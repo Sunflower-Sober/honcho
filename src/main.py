@@ -54,6 +54,7 @@ from src.startup import (
     validate_embedding_schema,
     validate_queue_item_batches,
     validate_tenant_isolation,
+    warm_embedding_client,
 )
 from src.telemetry import (
     initialize_telemetry_async,
@@ -169,6 +170,10 @@ async def lifespan(_: FastAPI):
     # wired: missing or disabled queue_item_batches triggers would leave
     # enqueued work invisible to every deriver, with no error anywhere.
     await validate_queue_item_batches(engine)
+    # One embedding call before uvicorn opens the port, so a new revision's first member recall does
+    # not pay the cold call.
+    if settings.EMBEDDING.WARM_ON_STARTUP:
+        await warm_embedding_client()
 
     try:
         await init_cache()

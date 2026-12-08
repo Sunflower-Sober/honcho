@@ -82,7 +82,7 @@ from src.llm.types import LLMTelemetryContext
 from src.telemetry import prometheus_metrics
 from src.telemetry.events.llm import CallPurpose
 from src.utils import keyword as kw
-from src.utils import temporal
+from src.utils import said_time, temporal
 from src.utils.work_unit import construct_work_unit_key
 
 logger = logging.getLogger(__name__)
@@ -151,6 +151,7 @@ class Pending:
     waiting: bool = False  # failed recently (NOT_BEFORE_KEY): only a candidate in this run
     closed_already: bool = False  # a newer fact closed it while it waited: done, not judged
     source: str | None = None  # the peer's own words it was taken from (judged rows only)
+    said_unknown: bool = False  # no cited message, no metadata time: said_at is the ingest time, a sort key only
 
 
 @dataclass
@@ -445,13 +446,9 @@ async def _load_sources(db: AsyncSession, tenant: str, workspace_name: str, obse
             p.source = " … ".join(source_excerpt(m, new_words, old_words) for m in reversed(msgs))
 
 
-def _said_at(cited: dt.datetime | None, metadata: dict | None, created_at: dt.datetime) -> dt.datetime:
-    if cited is not None:
-        return cited if cited.tzinfo else cited.replace(tzinfo=dt.UTC)
-    raw = (metadata or {}).get("message_created_at")
-    parsed = temporal.parse_when(raw) if isinstance(raw, str) else None
-    t = parsed or created_at
-    return t if t.tzinfo else t.replace(tzinfo=dt.UTC)
+def _said_at(cited: dt.datetime | None, metadata: dict | None) -> dt.datetime | None:
+    """said_time.said_at for a pending row (recorded_at is NULL): None when no real time exists."""
+    return said_time.said_at(cited=cited, metadata=metadata)
 
 
 def _utc(t: dt.datetime) -> dt.datetime:
@@ -827,20 +824,11 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
     result = TemporalResult()
     t0 = time.perf_counter()
     D = models.Document
-    C = models.ConclusionSourceMessage
-    M = models.Message
     Cn = models.Collection
     tenant = models.scoped_tenant_id()
     async with tracked_db("temporal.read", read_only=True) as db:
         live = live_document_row(workspace_name, peer_pair=(observer, observed))
-        cited = (
-            select(func.max(M.created_at))
-            .select_from(C)
-            .join(M, (M.tenant_id == C.tenant_id) & (M.public_id == C.message_id))
-            .where(C.tenant_id == D.tenant_id, C.conclusion_id == D.id)
-            .correlate(D)
-            .scalar_subquery()
-        )
+        cited = said_time.cited_said_at(D)
         base = (select(D.id, D.content, D.internal_metadata, D.created_at, D.embedding, cited, D.valid_to)
                 .where(D.tenant_id == tenant, D.workspace_name == workspace_name, live, D.recorded_at.is_(None))
                 .limit(PENDING_LIMIT))
@@ -857,14 +845,17 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
         attempts: dict[str, int] = {}
         timeouts: dict[str, int] = {}
         for rid, content, metadata, created_at, embedding, cited_at, valid_to, is_waiting in rows:
-            said = _said_at(cited_at, metadata, created_at)
-            anchored, start = temporal.anchor(content, said)
+            known = _said_at(cited_at, metadata)
+            # No real said time: the ingest time orders the run and fills the processed marker
+            # only; said_unknown keeps it out of every said time (said_time module docstring).
+            said = known or _utc(created_at)
+            anchored, start = temporal.anchor(content, said) if known else (content, None)
             valid_from = dt.datetime.combine(start, dt.time(), dt.UTC) if start else said
             pending.append(
                 Pending(rid, content, said, valid_from,
                         list(embedding) if embedding is not None else None,
                         anchored if anchored != content else None, waiting=is_waiting,
-                        closed_already=valid_to is not None)
+                        closed_already=valid_to is not None, said_unknown=known is None)
             )
             attempts[rid] = int((metadata or {}).get(ATTEMPTS_KEY) or 0)
             timeouts[rid] = int((metadata or {}).get(TIMEOUTS_KEY) or 0)
@@ -1105,6 +1096,9 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
             if p.id not in still:
                 continue
             values: dict[str, object] = {"recorded_at": p.said_at, "valid_from": p.valid_from}
+            if p.said_unknown:
+                values["internal_metadata"] = D.internal_metadata.op("||")(
+                    func.jsonb_build_object(said_time.SAID_UNKNOWN_KEY, True))
             if p.new_content is not None:
                 values["content"] = p.new_content
             cond = [D.tenant_id == tenant, D.workspace_name == workspace_name, D.id == p.id,

@@ -81,13 +81,13 @@ async def test_corpus_growth_inside_ttl_keeps_every_match_positive(
     D = models.Document
     # First recall: the corpus has 2 rows, both with the word; the stats get cached.
     first = _SeqDb([[("a", "'naltrexon':1"), ("b", "'naltrexon':1 'dose':2")], (2, 2.0)])
-    await hc._keyword_ranks(first, D.id, D.content, [], ["naltrexon"], {}, stats_key=key)
+    await hc._keyword_ranks(first, D.id, D.content, D.content_tsv, [], ["naltrexon"], {}, stats_key=key)
     # A backfill adds rows inside the TTL: now 4 rows match and the corpus has 50.
     rows = [("a", "'naltrexon':1"), ("b", "'naltrexon':1 'dose':2"),
             ("c", "'naltrexon':1 'week':2"), ("d", "'naltrexon':1 'sleep':2")]
     second = _SeqDb([rows, (50, 2.0)])
     scores, _ = await hc._keyword_ranks(
-        second, D.id, D.content, [], ["naltrexon"], {}, stats_key=key
+        second, D.id, D.content, D.content_tsv, [], ["naltrexon"], {}, stats_key=key
     )
     assert set(scores) == {"a", "b", "c", "d"}
     assert all(v > 0 for v in scores.values()), scores

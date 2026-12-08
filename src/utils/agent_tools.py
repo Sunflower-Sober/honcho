@@ -8,7 +8,7 @@ from functools import partial
 from typing import Any, cast
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import crud, models, schemas
@@ -31,14 +31,13 @@ from src.utils.evidence import EvidenceAccumulator
 from src.utils.formatting import (
     format_datetime_utc,
     format_new_turn_with_timestamp,
-    parse_datetime_iso,
-    utc_now_iso,
 )
 from src.utils.representation import (
     ALLOWLIST_SAFE_LEVELS,
     Representation,
     allowlist_safe_levels,
 )
+from src.utils.said_time import fact_said_at
 from src.utils.sanitization import strip_nul
 from src.utils.scopes import is_scope_peer_name
 from src.utils.summarizer import get_recent_peer_summaries
@@ -1019,7 +1018,7 @@ async def create_observations(
     session_name: str | None,
     workspace_name: str,
     message_ids: list[int],
-    message_created_at: str,
+    message_created_at: str | None,
     run_id: str | None = None,
     parent_category: str | None = None,
     history: DreamHistoryTarget | None = None,
@@ -1429,16 +1428,14 @@ async def _latest_source_timestamp(
     ctx: ToolContext,
     observations: list[schemas.ObservationInput],
 ) -> str | None:
-    """Latest ``message_created_at`` across all source observations in the batch.
+    """The newest said time (said_time.fact_said_at) of the source observations in the batch.
 
-    Dreamer conclusions (deductive/inductive) are derived from existing
-    observations referenced by ``source_ids`` rather than from live messages.
-    Their logical timestamp is the point when the conclusion became possible
-    from its evidence, not when the dreamer happened to run, so we date
-    ``internal_metadata["message_created_at"]`` to the most recent source
-    observation. The physical ``Document.created_at`` column remains the insert
-    time. Returns None if no source_ids resolve to a usable timestamp (caller
-    falls back to now).
+    Dreamer conclusions (deductive/inductive) are derived from existing observations referenced by
+    ``source_ids`` rather than from live messages. Their logical timestamp is the point when the
+    conclusion became possible from its evidence, not when the dreamer happened to run. The physical
+    ``Document.created_at`` column remains the insert time. Returns None when no source has a real
+    said time: the conclusion is stored with no time and recall shows "date unknown", never the
+    dream's own time.
     """
     source_ids: list[str] = []
     for obs in observations:
@@ -1447,8 +1444,9 @@ async def _latest_source_timestamp(
     if not source_ids:
         return None
 
-    latest: datetime | None = None
+    D = models.Document
     async with tracked_db("create_observations.source_ts", read_only=True) as db:
+        # The sources this context may read (the same lookup as before), then their said time.
         docs = await crud.fetch_documents_by_ids(
             db,
             workspace_name=ctx.workspace_name,
@@ -1456,18 +1454,15 @@ async def _latest_source_timestamp(
             observed=ctx.observed,
             document_ids=list(set(source_ids)),
         )
-        for doc in docs:
-            raw = doc.internal_metadata.get("message_created_at")
-            if not isinstance(raw, str):
-                continue
-            try:
-                # always tz-aware, so the comparison below can't crash on mixed formats
-                parsed = parse_datetime_iso(raw)
-            except ValueError:
-                continue
-            if latest is None or parsed > latest:
-                latest = parsed
-
+        if not docs:
+            return None
+        latest = await db.scalar(
+            select(func.max(fact_said_at(D))).where(
+                D.tenant_id == models.scoped_tenant_id(),
+                D.workspace_name == ctx.workspace_name,
+                D.id.in_(sorted({d.id for d in docs})),
+            )
+        )
     return format_datetime_utc(latest) if latest is not None else None
 
 
@@ -1574,9 +1569,7 @@ async def _handle_create_observations_impl(
         # latest source observation, which is when the inference became possible.
 
         message_ids = []
-        message_created_at = (
-            await _latest_source_timestamp(ctx, observations)
-        ) or utc_now_iso()
+        message_created_at = await _latest_source_timestamp(ctx, observations)
 
     # Use lock to serialize database writes (prevents concurrent commit issues)
     async with ctx.db_lock:

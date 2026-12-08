@@ -96,6 +96,7 @@ async def test_a_stricter_server_timeout_is_kept(
         return 500
 
     monkeypatch.setattr(search_module, "_server_statement_timeout_ms", _server)
+    monkeypatch.setattr(search_module, "_server_timeout_ms", None)  # read once per process
     async with search_db("test.search") as db:
         assert 0 < _ms(await _statement_timeout(db)) <= 500
 

@@ -412,12 +412,20 @@ async def test_cursor_merge_keeps_other_note_keys(
 def test_format_lists_items_and_the_remainder():
     text = format_work_list(
         WorkList(
-            items=[WorkItem(id="a1", content="likes tea", created_at=T0)],
+            items=[WorkItem(id="a1", content="likes tea", created_at=T0, stated_at=T0)],
             remaining=3,
         )
     )
     assert "- [id:a1] [2026-10-01] likes tea" in text
     assert "3 more are not shown" in text
+
+
+def test_format_shows_date_unknown_not_the_insertion_time():
+    """No said time: "date unknown", never the row's insertion day."""
+    text = format_work_list(
+        WorkList(items=[WorkItem(id="a1", content="likes tea", created_at=T0)], remaining=0)
+    )
+    assert "- [id:a1] [date unknown] likes tea" in text
 
 
 def test_format_shows_when_the_message_was_sent():

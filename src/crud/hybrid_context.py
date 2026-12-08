@@ -16,9 +16,13 @@ by time. This replaces that for ``retrieval=hybrid``:
   a kept fact cites it: the same information twice wastes the budget), then rendered in sections
   in time order, each line dated and aged relative to ``reference_time``.
 
-No LLM call. A handful of SQL statements, all scoped to one peer pair. Vector distances are exact
-over the peer's rows (``+ 0`` keeps Postgres off the shared HNSW index, which under a selective
-filter can return fewer rows than asked); the scan covers only one person's rows.
+With no query the candidates are the live facts ranked by RRF of most derived and most recent, plus
+the peer's newest messages, through the same weights, selection and rendering. No embedding call.
+
+No LLM call. A handful of SQL statements, all scoped to one peer pair. Every ranked list breaks ties
+on id, so the same store and query give the same recall every time. Vector distances are exact over
+the peer's rows (``+ 0`` keeps Postgres off the shared HNSW index, which under a selective filter
+can return fewer rows than asked); the scan covers only one person's rows.
 """
 
 from __future__ import annotations
@@ -30,7 +34,17 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Text, cast, func, literal, or_, select, text, true
+from sqlalchemy import (
+    Text,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    true,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
@@ -40,6 +54,7 @@ from src.db import api_max_overflow, api_pool_size
 from src.exceptions import SearchTimeoutError, ValidationException
 from src.utils import keyword as kw
 from src.utils import temporal
+from src.utils.said_time import ISO_TIMESTAMP_RE, UNKNOWN_LABEL, fact_said_at, label_day  # noqa: F401 (re-exported)
 from src.utils.search import BoundedSession, search_db, search_time_left_ms
 from src.utils.temporal import asks_about_past
 
@@ -77,6 +92,9 @@ FUZZY_MIN_SIMILARITY = 0.6  # pg_trgm's own default word_similarity_threshold
 MESSAGE_WEIGHT = 0.7
 SUPERSEDED_WEIGHT = 0.5
 MESSAGE_SNIPPET_CHARS = 320
+# Query-free overview: facts read per list (most derived, most recent) and newest messages.
+OVERVIEW_FACTS = 50
+OVERVIEW_MESSAGES = 10
 
 
 @dataclass
@@ -84,7 +102,7 @@ class Item:
     kind: str  # "fact" | "message"
     id: str
     text: str
-    said_at: dt.datetime
+    said_at: dt.datetime | None  # None: no real time (said_time), rendered "date unknown"
     score: float = 0.0
     valid_to: dt.datetime | None = None
     superseded_by: str | None = None
@@ -215,44 +233,56 @@ def fuse(
 
 
 async def _lexemes(db: AsyncSession, query: str, words: list[str]) -> tuple[list[str], dict[str, str]]:
-    q_tsv = await db.scalar(select(cast(func.to_tsvector("english", query), Text)))
+    """The query's lexemes, and each 4+ letter word's own lexeme ('' for a stopword).
+    One statement: both are pure functions of the query text."""
+    q_tsv, pairs = (
+        await db.execute(
+            text(
+                "SELECT to_tsvector('english', CAST(:query AS text))::text, "
+                "(SELECT array_agg(ARRAY[w, strip(to_tsvector('english', w))::text] ORDER BY n) "
+                "FROM unnest(CAST(:words AS text[])) WITH ORDINALITY AS u(w, n))"
+            ),
+            {"query": query, "words": words},
+        )
+    ).one()
     lexemes = list(kw.parse_tsvector(q_tsv))
     word_lex: dict[str, str] = {}
-    if words:
-        rows = await db.execute(
-            text(
-                "SELECT w, strip(to_tsvector('english', w))::text "
-                "FROM unnest(CAST(:words AS text[])) AS w"
-            ),
-            {"words": words},
-        )
-        for w, tsv in rows.all():
-            lx = list(kw.parse_tsvector(tsv))
-            word_lex[w] = lx[0] if lx else ""
+    for w, tsv in pairs or []:
+        lx = list(kw.parse_tsvector(tsv))
+        word_lex[w] = lx[0] if lx else ""
     return lexemes, word_lex
+
+
+def stored_tsv(model: Any) -> Any:
+    """SQL: the row's ``to_tsvector('english', content)``, read from content_tsv where it is
+    stored (the trigger fills it on every write; scripts/backfill_content_tsv.py fills older
+    rows) and computed only for a row still waiting for the backfill. Same value either way."""
+    return func.coalesce(model.content_tsv, func.to_tsvector("english", model.content))
 
 
 async def _keyword_ranks(
     db: AsyncSession,
     id_col: Any,
     content_col: Any,
+    tsv_col: Any,
     where: list[Any],
     lexemes: list[str],
     word_lex: dict[str, str],
     stats_key: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, float], list[str]]:
-    """(BM25 scores, fuzzy order) of ids for one corpus. ``stats_key`` names the corpus
-    for the cached BM25 statistics; None computes them on every call."""
+    """(BM25 scores, fuzzy order) of ids for one corpus. ``tsv_col`` is the corpus's
+    ``to_tsvector('english', content)`` as stored (stored_tsv), read instead of parsing every
+    row on every recall. ``stats_key`` names the corpus for the cached BM25 statistics; None
+    computes them on every call."""
     scores: dict[str, float] = {}
     doc_freq: dict[str, int] = {}
-    tsv = func.to_tsvector("english", content_col)
     if lexemes:
         tsq = func.to_tsquery("simple", _tsquery_or(lexemes))
         rows = (
             await db.execute(
-                select(id_col, cast(tsv, Text))
-                .where(*where, tsv.op("@@")(tsq))
-                .order_by(func.ts_rank(tsv, tsq).desc())
+                select(id_col, cast(tsv_col, Text))
+                .where(*where, tsv_col.op("@@")(tsq))
+                .order_by(func.ts_rank(tsv_col, tsq).desc(), id_col)
                 .limit(KEYWORD_CAP)
             )
         ).all()
@@ -266,26 +296,46 @@ async def _keyword_ranks(
             # (the corpus grew inside the TTL) would turn idf negative, so it is
             # read again, avgdl with it.
             n, avgdl = await _corpus_stats_for(
-                db, stats_key, tsv, where, at_least=max(len(docs), *doc_freq.values(), 0)
+                db, stats_key, tsv_col, where, at_least=max(len(docs), *doc_freq.values(), 0)
             )
             scores = kw.bm25_scores(
                 lexemes, docs, corpus_size=n, avg_doc_len=avgdl, doc_freq=doc_freq
             )
+    return scores, await _fuzzy_order(
+        db, id_col, content_col, where, kw.fuzzy_candidates(word_lex, doc_freq)
+    )
+
+
+async def _fuzzy_order(
+    db: AsyncSession, id_col: Any, content_col: Any, where: list[Any], words: list[str]
+) -> list[str]:
+    """Ids by their best trigram word_similarity to any of ``words``: each word's top
+    FUZZY_TOP at FUZZY_MIN_SIMILARITY or more. One statement for all the words (a lateral
+    read per word), in word order and best first within a word, as the per-word loop it
+    replaces read them."""
+    if not words:
+        return []
+    w = func.unnest(cast(literal(words), ARRAY(Text))).table_valued("w", with_ordinality="n").render_derived(name="u")
+    sim = func.word_similarity(w.c.w, content_col)
+    per_word = (
+        select(id_col.label("rid"), sim.label("sim"))
+        .where(*where, w.c.w.op("<%")(content_col), sim >= FUZZY_MIN_SIMILARITY)
+        .order_by(sim.desc(), id_col)
+        .limit(FUZZY_TOP)
+        .lateral("hit")
+    )
+    rows = (
+        await db.execute(
+            select(per_word.c.rid, per_word.c.sim)
+            .select_from(w.join(per_word, true()))
+            .order_by(w.c.n, per_word.c.sim.desc(), per_word.c.rid)
+        )
+    ).all()
     fuzzy_best: dict[str, float] = {}
-    for word in kw.fuzzy_candidates(word_lex, doc_freq):
-        sim = func.word_similarity(literal(word), content_col)
-        rows = (
-            await db.execute(
-                select(id_col, sim)
-                .where(*where, literal(word).op("<%")(content_col), sim >= FUZZY_MIN_SIMILARITY)
-                .order_by(sim.desc())
-                .limit(FUZZY_TOP)
-            )
-        ).all()
-        for rid, s in rows:
-            key = str(rid)
-            fuzzy_best[key] = max(fuzzy_best.get(key, 0.0), float(s))
-    return scores, kw.ranked(fuzzy_best)
+    for rid, s_ in rows:
+        key = str(rid)
+        fuzzy_best[key] = max(fuzzy_best.get(key, 0.0), float(s_))
+    return kw.ranked(fuzzy_best)
 
 
 async def _corpus_stats_for(
@@ -387,22 +437,15 @@ async def _recent_cutoff(
     )
 
 
-def fact_said_at(D: Any = models.Document) -> Any:
-    """SQL: when the peer said the fact. ``recorded_at`` once supersede has run. Before that
-    (``recorded_at`` NULL, waiting for a run slot or the sweep) the time of the newest message it
-    cites, which is what supersede will set (temporal_facts._said_at); only a fact with no cited
-    message falls back to ``created_at``. With ``created_at`` alone, a fact waiting after a bulk
-    ingest showed the ingest date and sorted as the newest fact."""
-    C, M = models.ConclusionSourceMessage, models.Message
-    cited = (
-        select(func.max(M.created_at))
-        .select_from(C)
-        .join(M, (M.tenant_id == C.tenant_id) & (M.public_id == C.message_id))
-        .where(C.tenant_id == D.tenant_id, C.conclusion_id == D.id)
-        .correlate(D)
-        .scalar_subquery()
-    )
-    return func.coalesce(D.recorded_at, cited, D.created_at)
+def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
+    """The peer pair's live facts recorded by ``ref``: the candidates of every fact ranker."""
+    D = models.Document
+    return [
+        D.tenant_id == models.scoped_tenant_id(),
+        D.workspace_name == workspace_name,
+        live_document_row(workspace_name, peer_pair=(observer, observed)),
+        or_(D.recorded_at.is_(None), D.recorded_at <= ref),
+    ]
 
 
 async def _fact_candidates(
@@ -418,24 +461,19 @@ async def _fact_candidates(
 ) -> dict[str, float]:
     D = models.Document
     said = fact_said_at(D)
-    where = [
-        D.tenant_id == models.scoped_tenant_id(),
-        D.workspace_name == workspace_name,
-        live_document_row(workspace_name, peer_pair=(observer, observed)),
-        or_(D.recorded_at.is_(None), D.recorded_at <= ref),
-    ]
+    where = _fact_where(workspace_name, observer, observed, ref)
     vector: list[str] = []
     if embedding is not None:
         dist = D.embedding.cosine_distance(embedding)
         rows = await db.execute(
-            select(D.id).where(*where, D.embedding.isnot(None)).order_by(dist + 0).limit(VECTOR_TOP)
+            select(D.id).where(*where, D.embedding.isnot(None)).order_by(dist + 0, D.id).limit(VECTOR_TOP)
         )
         vector = [str(r[0]) for r in rows.all()]
     bm25, fuzzy_order = await _keyword_ranks(
-        db, D.id, D.content, where, lexemes, word_lex,
+        db, D.id, D.content, stored_tsv(D), where, lexemes, word_lex,
         stats_key=("facts", models.scoped_tenant_id(), workspace_name, observer, observed),
     )
-    rows = await db.execute(select(D.id).where(*where).order_by(said.desc()).limit(RECENT_FACTS))
+    rows = await db.execute(select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id).limit(RECENT_FACTS))
     return fuse(vector, bm25, fuzzy_order, [str(r[0]) for r in rows.all()])
 
 
@@ -476,12 +514,12 @@ async def _message_candidates(
                 E.workspace_name == workspace_name,
                 E.peer_name == observed,
             )
-            .order_by(dist + 0)
+            .order_by(dist + 0, E.message_id)
             .limit(VECTOR_TOP * 2)
         )
         vector = list(dict.fromkeys(str(r[0]) for r in rows.all()))[:VECTOR_TOP]
     bm25, fuzzy_order = await _keyword_ranks(
-        db, M.public_id, M.content, where, lexemes, word_lex,
+        db, M.public_id, M.content, stored_tsv(M), where, lexemes, word_lex,
         stats_key=("messages", models.scoped_tenant_id(), workspace_name, observed),
     )
     return fuse(vector, bm25, fuzzy_order)
@@ -596,68 +634,147 @@ async def hybrid_peer_context(
                 await asyncio.gather(message_side, return_exceptions=True)
             raise
 
-        D = models.Document
-        fact_ids = kw.ranked(fact_scores)[:150]
-        facts: dict[str, Item] = {}
-        if fact_ids:
+        facts, messages = await _load_items(db, workspace_name, fact_scores, msg_scores, words)
+
+    return _select_and_render(facts, messages, budget, ref, observed, tt, past)
+
+
+async def _overview_scores(
+    db: AsyncSession, workspace_name: str, observer: str, observed: str, ref: dt.datetime
+) -> tuple[dict[str, float], dict[str, float]]:
+    """(fact scores, message scores) with no query. Facts: RRF of most derived (what the
+    person keeps coming back to) and most recent (where things stand now), equal weight. The
+    derived list holds only facts derived more than once: most facts are derived once, and
+    with them the list would be a second recency list, giving recent facts double weight.
+    Messages: the peer's newest at ``ref``, with no recent window left out, since a push is
+    read outside the chat."""
+    D, M = models.Document, models.Message
+    where = _fact_where(workspace_name, observer, observed, ref)
+    said = fact_said_at(D)
+    derived = await db.execute(
+        select(D.id)
+        .where(*where, D.times_derived > 1)
+        .order_by(D.times_derived.desc(), said.desc().nulls_last(), D.id)
+        .limit(OVERVIEW_FACTS)
+    )
+    recent = await db.execute(
+        select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id).limit(OVERVIEW_FACTS)
+    )
+    fact_scores = kw.rrf([[str(r[0]) for r in derived.all()], [str(r[0]) for r in recent.all()]])
+    newest = await db.execute(
+        select(M.public_id)
+        .where(
+            M.tenant_id == models.scoped_tenant_id(),
+            M.workspace_name == workspace_name,
+            M.peer_name == observed,
+            live_message_row(),
+            M.created_at <= ref,
+        )
+        .order_by(M.created_at.desc(), M.id.desc())
+        .limit(OVERVIEW_MESSAGES)
+    )
+    return fact_scores, kw.rrf([[str(r[0]) for r in newest.all()]])
+
+
+async def overview_peer_context(
+    workspace_name: str,
+    *,
+    observer: str,
+    observed: str,
+    reference_time: dt.datetime | None = None,
+    max_tokens: int | None = None,
+    tuning: dict[str, Any] | None = None,
+) -> str:
+    """What is known about ``observed`` with no query, rendered as ``hybrid_peer_context``
+    renders a recall: see the module docstring. A closed fact counts at SUPERSEDED_WEIGHT
+    and, when kept, sits under "Earlier facts, no longer current" with the fact that
+    replaced it, so the reader never takes it for the current state."""
+    tt = TimeTuning.parse(tuning)
+    budget = max_tokens or settings.TEMPORAL.DEFAULT_MAX_TOKENS
+    async with search_db("peers.context.overview", budget_ms=settings.TEMPORAL.CONTEXT_TIMEOUT_MS) as raw_db:
+        db = cast_session(BoundedSession(raw_db))
+        ref = _aware(reference_time) or await _reference_time(db, workspace_name, observed)
+        fact_scores, msg_scores = await _overview_scores(db, workspace_name, observer, observed, ref)
+        facts, messages = await _load_items(db, workspace_name, fact_scores, msg_scores, [])
+    return _select_and_render(facts, messages, budget, ref, observed, tt, past=False)
+
+
+async def _load_items(
+    db: AsyncSession,
+    workspace_name: str,
+    fact_scores: dict[str, float],
+    msg_scores: dict[str, float],
+    words: list[str],
+) -> tuple[dict[str, Item], dict[str, Item]]:
+    """The ranked facts and messages as Items: a kept superseded fact brings its successor,
+    a message knows which facts cite it, and messages carry MESSAGE_WEIGHT."""
+    D = models.Document
+    fact_ids = kw.ranked(fact_scores)[:150]
+    facts: dict[str, Item] = {}
+    if fact_ids:
+        rows = await db.execute(
+            select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
+                D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(fact_ids)
+            ).order_by(D.id)  # id order: items with equal scores keep one order (select_items is stable)
+        )
+        for rid, content, said_at, valid_to, sup, valid_from in rows.all():
+            facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid],
+                              _aware(valid_to), sup, valid_from=_aware(valid_from))
+        # A superseded fact is shown with its successor, so the reader sees what replaced it.
+        missing = [f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts]
+        if missing:
             rows = await db.execute(
                 select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
-                    D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(fact_ids)
-                )
+                    D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
+                    D.id.in_(missing), D.deleted_at.is_(None),
+                ).order_by(D.id)
             )
             for rid, content, said_at, valid_to, sup, valid_from in rows.all():
-                facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid],
+                facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
                                   _aware(valid_to), sup, valid_from=_aware(valid_from))
-            # A superseded fact is shown with its successor, so the reader sees what replaced it.
-            missing = [f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts]
-            if missing:
-                rows = await db.execute(
-                    select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
-                        D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
-                        D.id.in_(missing), D.deleted_at.is_(None),
-                    )
-                )
-                for rid, content, said_at, valid_to, sup, valid_from in rows.all():
-                    facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
-                                      _aware(valid_to), sup, valid_from=_aware(valid_from))
 
-        M = models.Message
-        msg_ids = kw.ranked(msg_scores)[:100]
-        messages: dict[str, Item] = {}
-        if msg_ids:
-            rows = await db.execute(
-                select(M.public_id, M.content, M.created_at).where(
-                    M.tenant_id == models.scoped_tenant_id(), M.workspace_name == workspace_name, M.public_id.in_(msg_ids)
-                )
-            )
-            for pid, content, created_at in rows.all():
-                messages[pid] = Item("message", pid, kw.snippet(content, words, MESSAGE_SNIPPET_CHARS),
-                                     _aware(created_at), msg_scores[pid] * MESSAGE_WEIGHT)
-            C = models.ConclusionSourceMessage
-            cites: dict[str, set[str]] = {}
-            for conclusion_id, message_id in (
-                await db.execute(
-                    select(C.conclusion_id, C.message_id).where(
-                        C.tenant_id == models.scoped_tenant_id(), C.message_id.in_(list(messages))
-                    )
-                )
-            ).all():
-                cites.setdefault(message_id, set()).add(conclusion_id)
-            for pid, ids in cites.items():
-                messages[pid].cited_by = frozenset(ids)
+    M = models.Message
+    msg_ids = kw.ranked(msg_scores)[:100]
+    messages: dict[str, Item] = {}
+    if msg_ids:
+        # The rows and the facts that cite each one, in one statement.
+        C = models.ConclusionSourceMessage
+        cited_by = (
+            select(func.array_agg(C.conclusion_id))
+            .where(C.tenant_id == models.scoped_tenant_id(), C.message_id == M.public_id)
+            .correlate(M)
+            .scalar_subquery()
+        )
+        rows = await db.execute(
+            select(M.public_id, M.content, M.created_at, cited_by).where(
+                M.tenant_id == models.scoped_tenant_id(), M.workspace_name == workspace_name, M.public_id.in_(msg_ids)
+            ).order_by(M.public_id)
+        )
+        for pid, content, created_at, cites in rows.all():
+            messages[pid] = Item("message", pid, kw.snippet(content, words, MESSAGE_SNIPPET_CHARS),
+                                 _aware(created_at), msg_scores[pid] * MESSAGE_WEIGHT,
+                                 cited_by=frozenset(cites or ()))
+    return facts, messages
 
+
+def _select_and_render(
+    facts: dict[str, Item], messages: dict[str, Item], budget: int, ref: dt.datetime,
+    peer: str, tt: TimeTuning, past: bool,
+) -> str:
+    """Closed facts at SUPERSEDED_WEIGHT unless the query asks about the past; then the items
+    that fit ``budget``, rendered in sections."""
     for f in facts.values():
         if f.valid_to is not None and not past:
             f.score *= SUPERSEDED_WEIGHT
-    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, observed, tt)
-    return render_within(chosen, ref, observed, tt, budget)
+    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, peer, tt)
+    return render_within(chosen, ref, peer, tt, budget)
 
 
 def _span(item: Item, ref: dt.datetime) -> temporal.Span | None:
     """The span a fact is about (``temporal.time_span``), from its text and the day it was
     said in the user's zone. The stored ``valid_from`` is the write-time resolver's one day in
     UTC terms: it stays for supersede and is not used here."""
-    if item.kind != "fact":
+    if item.kind != "fact" or item.said_at is None:
         return None
     return temporal.time_span(item.text, local_day(item.said_at, ref))
 
@@ -669,7 +786,7 @@ def _today(ref: dt.datetime) -> dt.date:
 
 
 def _is_plan(span: temporal.Span | None, item: Item, ref: dt.datetime) -> bool:
-    return (span is not None and span.precision != "since"
+    return (span is not None and span.precision != "since" and item.said_at is not None
             and span.start > local_day(item.said_at, ref))
 
 
@@ -709,7 +826,7 @@ def _label(span: temporal.Span) -> str:
 def _note(item: Item, ref: dt.datetime, tt: TimeTuning) -> str:
     """The time note after a current fact. Exact-day wording (a day count) only for a day."""
     span = _span(item, ref)
-    if span is None:
+    if span is None or item.said_at is None:
         return ""
     said = local_day(item.said_at, ref)
     if span.precision == "since":
@@ -732,13 +849,16 @@ def _note(item: Item, ref: dt.datetime, tt: TimeTuning) -> str:
 
 
 def _line(item: Item, ref: dt.datetime, tt: TimeTuning = NO_TUNING) -> str:
-    d = local_day(item.said_at, ref).isoformat()
+    """One rendered line. Every date in it comes from ``item.said_at`` (said_time's rule) or the
+    fact's ``valid_to``; a fact with no real said time shows "date unknown", never a guess."""
+    d = label_day(item.said_at, ref)
+    when_said = UNKNOWN_LABEL if item.said_at is None else f"{d}, {age(item.said_at, ref)}"
     if item.kind == "message":
-        return f'- [{d}, {age(item.said_at, ref)}] "{item.text}"'
+        return f'- [{when_said}] "{item.text}"'
     if item.valid_to is not None:
         return f"- [{d} to {local_day(item.valid_to, ref).isoformat()}] {item.text}"
     when = _note(item, ref, tt) if (tt.plan_clock or tt.event_days) else ""
-    return f"- [{d}, {age(item.said_at, ref)}] {item.text}{when}"
+    return f"- [{when_said}] {item.text}{when}"
 
 
 SECTIONS = (
@@ -824,7 +944,7 @@ def render(items: list[Item], ref: dt.datetime, peer: str, tt: TimeTuning = NO_T
 
     out: list[str] = []
     for key, _ in SECTIONS:
-        group = sorted((i for i in items if _section(i, ref, mode(i)) == key), key=lambda i: i.said_at)
+        group = sorted((i for i in items if _section(i, ref, mode(i)) == key), key=lambda i: (i.said_at is not None, i.said_at or ref))
         if not group:
             continue
         out.append(_heading(key, tt).format(peer=peer))

@@ -3,6 +3,9 @@
 
 [embedding]
 VECTOR_DIMENSIONS = 1536
+# One embedding call before the API takes traffic. The start goes on after the timeout.
+WARM_ON_STARTUP = true
+WARM_TIMEOUT_S = 60
 
 [embedding.model_config]
 transport = "openai"
