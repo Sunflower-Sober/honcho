@@ -62,6 +62,7 @@ COPY --from=builder --chown=app:app /app/.venv /app/.venv
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
 ENV HOME=/app
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 COPY --chown=app:app src/ /app/src/
 COPY --chown=app:app migrations/ /app/migrations/

@@ -1410,6 +1410,26 @@ class TemporalSettings(HonchoSettings):
     # of the pool is used for second connections; a recall beyond that reads one side after
     # the other (hybrid_context._second_connection_cap).
     CONTEXT_PARALLEL: bool = True
+    # Recall reads each member's pack (src/crud/vector_pack.py): the member's facts and
+    # messages in a few rows (int16 vectors, the stored tsvector counts, the shown fields),
+    # plus the change log since the pack was read. Every list is ranked in memory with the
+    # same result as the SQL path. False: the SQL path, and writes are logged only for
+    # members that already have a pack.
+    VECTOR_PACK: bool = False
+    # Decoded packs kept in each API process, least recently used out.
+    VECTOR_PACK_CACHE_MB: Annotated[float, Field(ge=0)] = 64.0
+    # The deriver builds packs: members per hour per deriver process, most recently active
+    # first. It builds a member's missing packs, rebuilds a pack recall cannot use (a session,
+    # peer or workspace changed since it was read) and folds changes that waited longer than
+    # VECTOR_PACK_FOLD_AGE_S. Recall itself never builds: a member with no pack is read from the
+    # source tables. 0: the deriver builds nothing (it still folds after each pass). Needs
+    # VECTOR_PACK on the deriver.
+    VECTOR_PACK_BUILDS_PER_HOUR: Annotated[int, Field(ge=0, le=36_000)] = 0
+    VECTOR_PACK_FOLD_AGE_S: Annotated[int, Field(ge=60)] = 900
+    # Rollback without a hand-run script: with VECTOR_PACK off and this on, the deriver
+    # empties the four pack tables (keys, packs, change logs; derived data only) at start and
+    # whenever keys reappear, so writes stop being logged. Ignored while VECTOR_PACK is on.
+    VECTOR_PACK_DROP: bool = False
     # Supersede runs (a backlog pass or a sweep) working at once across every deriver process; 0 =
     # no cap. They compete with recall for Postgres. A slot is held for one run (one LLM call), then
     # given back. A pass that finds every slot taken leaves its rows pending for the sweep

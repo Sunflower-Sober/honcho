@@ -1,10 +1,11 @@
 """FastAPI routes for peer resources and peer-scoped operations."""
 
+import asyncio
 import datetime
 import logging
 from contextlib import suppress
-from typing import Any, Literal
 from time import perf_counter
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
@@ -724,31 +725,33 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
     observed = o.target if o.target is not None else peer_id
     context_started = perf_counter()
 
+    # The query embedding starts at once and the database work that does not need it (the card, the
+    # keyword sides, the recent window, the vector packs) runs while it is in flight; only the
+    # vector ranking waits for it. A failed embedding is None, as before: recall goes on without the
+    # vector lists.
+    embedding_task: asyncio.Task[list[float] | None] | None = None
+    card_task: asyncio.Task[Any] | None = None
     try:
-        embedding: list[float] | None = None
         if o.search_query:
-            with (
-                suppress(Exception),
-                embedding_call_purpose(
-                    EmbeddingCallPurpose.SEARCH_MEMORY.value,
-                    workspace_name=workspace_id,
-                    parent_category="api",
-                ),
-            ):
+            truncated = False
+            with suppress(Exception):
                 # Truncate oversized user queries instead of dropping semantic
                 # search; embed() stays strict so agent queries still fail.
                 o.search_query = embedding_client.truncate_to_token_limit(o.search_query)
-                embedding = await embedding_client.embed(o.search_query)
+                truncated = True
+            if truncated:
+                embedding_task = asyncio.create_task(_query_embedding(workspace_id, o.search_query))
 
         mode = o.retrieval or settings.TEMPORAL.DEFAULT_RETRIEVAL
         representation_text: str | None = None
         if mode == "hybrid" and o.search_query:
+            card_task = asyncio.create_task(_peer_card(workspace_id, peer_id, observed))
             representation_text = await hybrid_peer_context(
                 workspace_id,
                 observer=peer_id,
                 observed=observed,
                 query=o.search_query,
-                embedding=embedding,
+                embedding=embedding_task,
                 reference_time=o.reference_time,
                 max_tokens=o.max_tokens,
                 skip_recent_messages=o.skip_recent_messages,
@@ -765,6 +768,7 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
                 max_tokens=o.max_tokens,
                 tuning=o.recall_tuning,
             )
+        embedding = await embedding_task if embedding_task is not None else None
 
         # Get the working representation
         representation = None if representation_text is not None else await crud.get_working_representation(
@@ -785,12 +789,10 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
             parent_category="api",
         )
 
-        async with tracked_db(
-            "peers.get_peer_context.peer_card", read_only=True
-        ) as card_db:
-            peer_card = await crud.get_peer_card(
-                card_db, workspace_id, observer=peer_id, observed=observed
-            )
+        if card_task is not None:
+            peer_card = await card_task
+        else:
+            peer_card = await _peer_card(workspace_id, peer_id, observed)
 
         response = schemas.PeerContext(
             peer_id=peer_id,
@@ -820,7 +822,32 @@ async def _peer_context(workspace_id: str, peer_id: str, o: "PeerContextOptions"
     except ValueError as e:
         logger.warning(f"Failed to get context for peer {peer_id}: {str(e)}")
         raise ResourceNotFoundException("Peer not found") from e
+    finally:
+        for task in (embedding_task, card_task):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                # Retrieves an error of a task this path did not await (no "never retrieved" log).
+                await asyncio.gather(task, return_exceptions=True)
 
+
+async def _query_embedding(workspace_id: str, query: str) -> list[float] | None:
+    """The query's embedding, or None when the call fails (recall then has no vector lists)."""
+    with (
+        suppress(Exception),
+        embedding_call_purpose(
+            EmbeddingCallPurpose.SEARCH_MEMORY.value,
+            workspace_name=workspace_id,
+            parent_category="api",
+        ),
+    ):
+        return await embedding_client.embed(query)
+    return None
+
+
+async def _peer_card(workspace_id: str, peer_id: str, observed: str) -> Any:
+    async with tracked_db("peers.get_peer_context.peer_card", read_only=True) as card_db:
+        return await crud.get_peer_card(card_db, workspace_id, observer=peer_id, observed=observed)
 
 
 

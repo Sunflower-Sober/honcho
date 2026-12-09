@@ -77,14 +77,14 @@ async def test_hybrid_budget_covers_every_statement(
     """Statements that each fit the budget but together exceed it: the recall still stops."""
     workspace, peer = sample_data
     monkeypatch.setattr(settings.TEMPORAL, "CONTEXT_TIMEOUT_MS", 400)
-    real_candidates = hybrid_context._fact_candidates  # pyright: ignore[reportPrivateUsage]
+    real_side = hybrid_context._fact_side  # pyright: ignore[reportPrivateUsage]
 
     async def five_slow_statements(db, *args, **kwargs):  # pyright: ignore
         for _ in range(5):
             await db.execute(text("SELECT pg_sleep(0.2)"))
-        return await real_candidates(db, *args, **kwargs)
+        return await real_side(db, *args, **kwargs)
 
-    monkeypatch.setattr(hybrid_context, "_fact_candidates", five_slow_statements)
+    monkeypatch.setattr(hybrid_context, "_fact_side", five_slow_statements)
     started = time.monotonic()
     with pytest.raises(SearchTimeoutError):
         await hybrid_context.hybrid_peer_context(
@@ -146,9 +146,9 @@ async def test_hybrid_recall_when_messages_vanish_between_reads(
     workspace, peer = sample_data
 
     async def gone(*_args, **_kwargs):  # pyright: ignore
-        return {"no-such-message": 1.0}
+        return {"no-such-message": 1.0}, None
 
-    monkeypatch.setattr(hybrid_context, "_message_candidates", gone)
+    monkeypatch.setattr(hybrid_context, "_message_scores", gone)
     out = await hybrid_context.hybrid_peer_context(
         workspace.name,
         observer=peer.name,

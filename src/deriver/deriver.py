@@ -6,6 +6,7 @@ from nanoid import generate as generate_nanoid
 
 from src import crud
 from src.config import ConfiguredModelSettings, settings
+from src.crud import vector_pack
 from src.crud.representation import RepresentationManager
 from src.crud.temporal_facts import apply_temporal_backlog, more_work_pending
 from src.dependencies import tracked_db
@@ -345,6 +346,10 @@ async def process_representation_tasks_batch(
                     observer,
                     observed,
                 )
+
+    # sam-temporal: fold this pass's writes into the member packs recall reads.
+    if successful_observer_count:
+        await vector_pack.fold_after_write(latest_message.workspace_name, list(observers), observed)
 
     # Log metrics
     overall_duration = (time.perf_counter() - overall_start) * 1000

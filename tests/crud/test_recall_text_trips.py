@@ -257,8 +257,9 @@ async def test_tied_rows_come_back_in_id_order(db_session: AsyncSession):
                                        content="Synthetic sponsor meeting on Tuesday", level="explicit"))
     await db_session.commit()
     D = models.Document
-    # the database's own id order (its collation, not Python's)
-    ids = list((await db_session.execute(select(D.id).where(D.workspace_name == ws).order_by(D.id))).scalars())
+    # byte order (COLLATE "C"), not the database collation: the member pack orders ids the same way
+    ids = list((await db_session.execute(select(D.id).where(D.workspace_name == ws).order_by(D.id.collate("C")))).scalars())
+    assert ids == sorted(ids)
     where = [D.workspace_name == ws]
     fuzzy = await hc._fuzzy_order(db_session, D.id, D.content, where, ["sponser"])
     assert fuzzy == ids[: hc.FUZZY_TOP]

@@ -38,7 +38,7 @@ def _patch(monkeypatch: pytest.MonkeyPatch, fact_error: Exception | None = None)
         await asyncio.sleep(0.01)
         if fact_error is not None:
             raise fact_error
-        return {}
+        return {}, None
 
     async def cutoff(db: Any, *_a: Any):
         seen["cutoff"] = db._db.name
@@ -51,14 +51,14 @@ def _patch(monkeypatch: pytest.MonkeyPatch, fact_error: Exception | None = None)
         except asyncio.CancelledError:
             seen["cancelled"] = True
             raise
-        return {}
+        return {}, None
 
     monkeypatch.setattr(hc, "search_db", search_db)
     monkeypatch.setattr(hc, "search_time_left_ms", lambda _db: 1234)
     monkeypatch.setattr(hc, "_lexemes", lexemes)
-    monkeypatch.setattr(hc, "_fact_candidates", facts)
+    monkeypatch.setattr(hc, "_fact_side", facts)
     monkeypatch.setattr(hc, "_recent_cutoff", cutoff)
-    monkeypatch.setattr(hc, "_message_candidates", messages)
+    monkeypatch.setattr(hc, "_message_scores", messages)
     return seen
 
 

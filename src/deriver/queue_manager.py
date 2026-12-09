@@ -75,6 +75,9 @@ load_dotenv(override=True)
 # shares one budget.
 MAX_RETRYABLE_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
+# sam-temporal pack builder: with nothing to build, look again after this; coverage log period.
+PACK_BUILD_IDLE_S = 60.0
+PACK_COVERAGE_LOG_S = 600.0
 
 
 class WorkerOwnership(NamedTuple):
@@ -151,6 +154,8 @@ class QueueManager:
         self.active_tasks: set[asyncio.Task[None]] = set()
         self.worker_ownership: dict[str, WorkerOwnership] = {}
         self.queue_empty_flag: asyncio.Event = asyncio.Event()
+        # sam-temporal: the pack builder (_maybe_pack_build)
+        self._pack_build_task: asyncio.Task[None] | None = None
 
         # Current adaptive polling interval; grows while idle/erroring and
         # resets to the base interval as soon as work is claimed.
@@ -444,6 +449,70 @@ class QueueManager:
 
         self._temporal_sweep_task = asyncio.create_task(run())
 
+    def _maybe_pack_build(self) -> None:
+        """sam-temporal: keep one pack-builder task running (``_pack_build_loop``) while
+        TEMPORAL_VECTOR_PACK and TEMPORAL_VECTOR_PACK_BUILDS_PER_HOUR are on. It paces itself,
+        so an idle queue's long poll interval does not slow it; it never blocks polling."""
+        t = settings.TEMPORAL
+        if not (
+            (t.VECTOR_PACK and t.VECTOR_PACK_BUILDS_PER_HOUR)
+            or (t.VECTOR_PACK_DROP and not t.VECTOR_PACK)
+        ):
+            return
+        task = self._pack_build_task
+        if task is not None and not task.done():
+            return
+        self._pack_build_task = asyncio.create_task(self._pack_build_loop())
+
+    async def _pack_build_loop(self) -> None:
+        """One member per 3600 / BUILDS_PER_HOUR seconds (crud/vector_pack.build_next), one
+        at a time; with nothing to build, look again after PACK_BUILD_IDLE_S. Coverage counts
+        are logged every PACK_COVERAGE_LOG_S. With VECTOR_PACK off and VECTOR_PACK_DROP on, it
+        empties the pack tables instead (vector_pack.drop_all), checking every
+        PACK_BUILD_IDLE_S. Ends at shutdown or when the settings go off."""
+        from src.crud import vector_pack
+
+        coverage_at = -PACK_COVERAGE_LOG_S
+        while not self.shutdown_event.is_set():
+            t = settings.TEMPORAL
+            if t.VECTOR_PACK_DROP and not t.VECTOR_PACK:
+                try:
+                    await vector_pack.drop_all()
+                except Exception:  # noqa: BLE001
+                    logger.exception("vector pack drop failed")
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self.shutdown_event.wait(), timeout=PACK_BUILD_IDLE_S
+                    )
+                continue
+            per_hour = t.VECTOR_PACK_BUILDS_PER_HOUR
+            if not (t.VECTOR_PACK and per_hour):
+                return
+            started = time.monotonic()
+            idle = True
+            try:
+                if started - coverage_at >= PACK_COVERAGE_LOG_S:
+                    coverage_at = started
+                    c = await vector_pack.coverage()
+                    logger.info(
+                        "vector pack coverage: members %d with packs %d missing %d parent %d stale %d",
+                        c["members"],
+                        c["members"] - c["missing"],
+                        c["missing"],
+                        c["parent"],
+                        c["stale"],
+                    )
+                idle = await vector_pack.build_next() == 0
+            except Exception:  # noqa: BLE001 - the builder must never end on one error
+                logger.exception("vector pack builder failed")
+            wait = 3600.0 / per_hour
+            if idle:
+                wait = max(wait, PACK_BUILD_IDLE_S)
+            delay = wait - (time.monotonic() - started)
+            if delay > 0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.shutdown_event.wait(), timeout=delay)
+
     async def _maybe_cleanup_stale_work_units(self) -> None:
         """Run stale-work-unit cleanup at most once per (jittered) interval.
 
@@ -666,6 +735,10 @@ class QueueManager:
                     self._maybe_temporal_sweep()
                 except Exception:  # noqa: BLE001 - the sweep must never stop polling
                     logger.exception("temporal sweep could not start")
+                try:
+                    self._maybe_pack_build()
+                except Exception:  # noqa: BLE001 - the builder must never stop polling
+                    logger.exception("vector pack builder could not start")
 
                 # Check if we have capacity before querying. There is work to do
                 # (workers are busy), so keep the base interval for fast pickup

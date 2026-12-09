@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import functools
 import logging
+import struct
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -49,12 +53,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
+from src.crud import vector_pack as vp
 from src.crud.lifecycle import live_document_row, live_message_row
 from src.db import api_max_overflow, api_pool_size
 from src.exceptions import SearchTimeoutError, ValidationException
 from src.utils import keyword as kw
-from src.utils import temporal
-from src.utils.said_time import ISO_TIMESTAMP_RE, UNKNOWN_LABEL, fact_said_at, label_day  # noqa: F401 (re-exported)
+from src.utils import temporal, trgm
+from src.utils.said_time import (  # noqa: F401 (re-exported)
+    ISO_TIMESTAMP_RE,
+    UNKNOWN_LABEL,
+    fact_said_at,
+    label_day,
+)
 from src.utils.search import BoundedSession, search_db, search_time_left_ms
 from src.utils.temporal import asks_about_past
 
@@ -95,6 +105,24 @@ MESSAGE_SNIPPET_CHARS = 320
 # Query-free overview: facts read per list (most derived, most recent) and newest messages.
 OVERVIEW_FACTS = 50
 OVERVIEW_MESSAGES = 10
+
+
+class QueryVector:
+    """The query embedding, given as a value or as something to await (the call still in
+    flight). Statements that do not need it run first; ``get`` waits for it only when the
+    vector ranking needs it."""
+
+    def __init__(self, source: list[float] | Awaitable[list[float] | None] | None) -> None:
+        self._source = source
+        self._done = source is None or isinstance(source, list)
+        self._value: list[float] | None = source if isinstance(source, list) else None
+
+    async def get(self) -> list[float] | None:
+        if not self._done:
+            assert self._source is not None and not isinstance(self._source, list)
+            self._value = await self._source
+            self._done = True
+        return self._value
 
 
 @dataclass
@@ -282,7 +310,7 @@ async def _keyword_ranks(
             await db.execute(
                 select(id_col, cast(tsv_col, Text))
                 .where(*where, tsv_col.op("@@")(tsq))
-                .order_by(func.ts_rank(tsv_col, tsq).desc(), id_col)
+                .order_by(func.ts_rank(tsv_col, tsq).desc(), id_col.collate("C"))
                 .limit(KEYWORD_CAP)
             )
         ).all()
@@ -320,7 +348,7 @@ async def _fuzzy_order(
     per_word = (
         select(id_col.label("rid"), sim.label("sim"))
         .where(*where, w.c.w.op("<%")(content_col), sim >= FUZZY_MIN_SIMILARITY)
-        .order_by(sim.desc(), id_col)
+        .order_by(sim.desc(), id_col.collate("C"))
         .limit(FUZZY_TOP)
         .lateral("hit")
     )
@@ -328,7 +356,7 @@ async def _fuzzy_order(
         await db.execute(
             select(per_word.c.rid, per_word.c.sim)
             .select_from(w.join(per_word, true()))
-            .order_by(w.c.n, per_word.c.sim.desc(), per_word.c.rid)
+            .order_by(w.c.n, per_word.c.sim.desc(), per_word.c.rid.collate("C"))
         )
     ).all()
     fuzzy_best: dict[str, float] = {}
@@ -345,6 +373,7 @@ async def _corpus_stats_for(
     where: list[Any],
     *,
     at_least: int = 0,
+    computed: tuple[int, float | None] | None = None,
 ) -> tuple[int, float]:
     """(row count, mean lexemes per row) of a corpus, cached per process by ``key``.
     A cached count below ``at_least`` (rows the caller has just seen) is stale: the
@@ -356,9 +385,12 @@ async def _corpus_stats_for(
         hit = _corpus_stats.get(key)
         if hit is not None and now - hit[0] < CORPUS_STATS_TTL_S and hit[1] >= at_least:
             return hit[1], hit[2]
-    n, avgdl = (
-        await db.execute(select(func.count(), func.avg(func.length(tsv))).where(*where))
-    ).one()
+    if computed is not None:  # the same count and mean, from a member pack (_keyword_in_memory)
+        n, avgdl = computed
+    else:
+        n, avgdl = (
+            await db.execute(select(func.count(), func.avg(func.length(tsv))).where(*where))
+        ).one()
     # Rows deleted between the caller's read and this one can leave the count below
     # what the caller saw; idf needs n >= every df.
     n, avgdl = max(int(n or 0), at_least), float(avgdl or 1.0)
@@ -454,49 +486,254 @@ async def _fact_candidates(
     observer: str,
     observed: str,
     query: str,
-    embedding: list[float] | None,
+    qv: QueryVector | list[float] | None,
     ref: dt.datetime,
     lexemes: list[str],
     word_lex: dict[str, str],
 ) -> dict[str, float]:
+    """The fused scores of the member's facts (see _fact_side)."""
+    return (await _fact_side(db, workspace_name, observer, observed, qv, ref, lexemes, word_lex))[0]
+
+
+async def _fact_side(
+    db: AsyncSession,
+    workspace_name: str,
+    observer: str,
+    observed: str,
+    qv: QueryVector | list[float] | None,
+    ref: dt.datetime,
+    lexemes: list[str],
+    word_lex: dict[str, str],
+) -> tuple[dict[str, float], dict[str, vp.Row] | None]:
+    """(fused scores, the member's fact rows by id when they came from the member pack)."""
+    qv = qv if isinstance(qv, QueryVector) else QueryVector(qv)
+    stats_key = ("facts", models.scoped_tenant_id(), workspace_name, observer, observed)
+    if settings.TEMPORAL.VECTOR_PACK:
+        view = await _pack_view(db, vp.FACT, workspace_name, observer, observed)
+        if view is not None:
+            ref_us = vp.us(ref)
+            assert ref_us is not None
+            eligible = [r for r in view.rows() if r.recorded is None or r.recorded <= ref_us]
+            kw_ranks = await _keyword_in_memory(eligible, lexemes, word_lex, stats_key)
+            # said DESC NULLS LAST, then id, as the SQL path orders them
+            recent = [
+                r.id for r in sorted(eligible, key=lambda r: (r.said is None, -(r.said or 0), r.id))[:RECENT_FACTS]
+            ]
+            vector: list[str] = []
+            embedding = await qv.get()
+            if embedding is not None:
+                ids = {r.id for r in eligible}
+                vector = [rid for rid, _ in await vp.vector_list(db, view, ids, embedding, VECTOR_TOP)]
+            vp.counts["fact_pack"] += 1
+            return fuse(vector, kw_ranks[0], kw_ranks[1], recent), view.by_id()
+    vp.counts["source"] += 1
     D = models.Document
     said = fact_said_at(D)
     where = _fact_where(workspace_name, observer, observed, ref)
-    vector: list[str] = []
+    bm25, fuzzy_order = await _keyword_ranks(
+        db, D.id, D.content, stored_tsv(D), where, lexemes, word_lex, stats_key=stats_key,
+    )
+    rows = await db.execute(select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id.collate("C")).limit(RECENT_FACTS))
+    recent = [str(r[0]) for r in rows.all()]
+    # The vector list last: it is the one statement that needs the query embedding, which
+    # may still be in flight while the statements above run.
+    vector = []
+    embedding = await qv.get()
     if embedding is not None:
         dist = D.embedding.cosine_distance(embedding)
         rows = await db.execute(
-            select(D.id).where(*where, D.embedding.isnot(None)).order_by(dist + 0, D.id).limit(VECTOR_TOP)
+            select(D.id).where(*where, D.embedding.isnot(None)).order_by(dist + 0, D.id.collate("C")).limit(VECTOR_TOP)
         )
         vector = [str(r[0]) for r in rows.all()]
-    bm25, fuzzy_order = await _keyword_ranks(
-        db, D.id, D.content, stored_tsv(D), where, lexemes, word_lex,
-        stats_key=("facts", models.scoped_tenant_id(), workspace_name, observer, observed),
-    )
-    rows = await db.execute(select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id).limit(RECENT_FACTS))
-    return fuse(vector, bm25, fuzzy_order, [str(r[0]) for r in rows.all()])
+    return fuse(vector, bm25, fuzzy_order, recent), None
 
 
-async def _message_candidates(
-    db: AsyncSession,
-    workspace_name: str,
-    observed: str,
-    embedding: list[float] | None,
-    ref: dt.datetime,
-    cutoff: dt.datetime | None,
-    lexemes: list[str],
-    word_lex: dict[str, str],
-) -> dict[str, float]:
+def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
+    D = models.Document
+    return [
+        D.tenant_id == models.scoped_tenant_id(),
+        D.workspace_name == workspace_name,
+        live_document_row(workspace_name, peer_pair=(observer, observed)),
+        or_(D.recorded_at.is_(None), D.recorded_at <= ref),
+    ]
+
+
+def _message_where(workspace_name: str, observed: str, before: dt.datetime) -> list[Any]:
     M = models.Message
-    before = cutoff if cutoff is not None else ref + dt.timedelta(microseconds=1)
-    where = [
+    return [
         M.tenant_id == models.scoped_tenant_id(),
         M.workspace_name == workspace_name,
         M.peer_name == observed,
         live_message_row(),
         M.created_at < before,
     ]
-    vector: list[str] = []
+
+
+async def _pack_view(db: Any, kind: str, workspace_name: str, observer: str, observed: str) -> vp.View | None:
+    """The member's pack with the rows changed since it was read laid over it, or None (read
+    the source tables). Recall never builds or folds a pack: Cloud Run throttles the API's CPU
+    outside a request, so the deriver builds them (vp.build_next) and folds after each pass."""
+    pack = await vp.load(db, kind, workspace_name, observer, observed)
+    if pack is None:
+        vp.counts["no_pack"] += 1
+        return None
+    return await vp.view(db, pack, kind, workspace_name, observer, observed)
+
+
+_D_WEIGHT = 0.1  # float4 0.1f, the default weight of to_tsvector's positions (D)
+
+
+def _ts_rank_or(tf: dict[str, int], lexemes: list[str]) -> float:
+    """Postgres ts_rank(tsvector, OR-tsquery) (tsrank.c calc_rank_or), with its float4
+    arithmetic, for a vector whose positions all carry weight D, as to_tsvector writes them.
+    Per matched lexeme with n positions: resj = sum(0.1f / j^2, j = 1..n) in float4, then
+    res += ((0.1f + resj) - 0.1f) / 1.64493406685 (a double, stored back in float4); the sum
+    divided by the number of distinct query lexemes. The SQL path orders and cuts its matches
+    by this value (then id), so the in-memory path must reproduce it bit for bit."""
+    # Postgres sums the distinct query lexemes in byte order (SortAndUniqItems), and float4
+    # addition depends on the order.
+    terms = sorted(set(lexemes), key=lambda t: t.encode())
+    w = _f32(_D_WEIGHT)
+    res = 0.0
+    for t in terms:
+        n = min(tf.get(t, 0), 256)  # a tsvector keeps at most 256 positions per lexeme
+        if n:
+            resj = 0.0
+            for j in range(n):
+                resj = _f32(resj + _f32(w / ((j + 1) * (j + 1))))
+            res = _f32(res + _f32(_f32(w + resj) - w) / 1.64493406685)
+    return _f32(res / len(terms)) if terms else 0.0
+
+
+async def _keyword_in_memory(
+    rows: list[vp.Row], lexemes: list[str], word_lex: dict[str, str], stats_key: tuple[Any, ...]
+) -> tuple[dict[str, float], list[str]]:
+    """_keyword_ranks over a member pack's eligible ``rows``: the same matches (the stored
+    tsvector holds a query lexeme), read in the same order (ts_rank, then id), the same corpus
+    statistics and the same trigram ranking (src/utils/trgm.py, a port of pg_trgm)."""
+    scores: dict[str, float] = {}
+    doc_freq: dict[str, int] = {}
+    if lexemes:
+        matches = [r for r in rows if any(lx in r.tf for lx in lexemes)]
+        # As the SQL path reads them: by ts_rank, then id, at most KEYWORD_CAP (the order also
+        # breaks ties in kw.ranked). ts_rank depends only on the query lexemes' counts, so it
+        # is computed once per distinct count tuple.
+        rank_of: dict[tuple[int, ...], float] = {}
+
+        def rank(r: vp.Row) -> float:
+            key = tuple(r.tf.get(lx, 0) for lx in lexemes)
+            if key not in rank_of:
+                rank_of[key] = _ts_rank_or(r.tf, lexemes)
+            return rank_of[key]
+
+        matches.sort(key=lambda r: (-rank(r), r.id))
+        matches = matches[:KEYWORD_CAP]
+        docs = {r.id: r.tf for r in matches}
+        for tf in docs.values():
+            for lx in lexemes:
+                if lx in tf:
+                    doc_freq[lx] = doc_freq.get(lx, 0) + 1
+        if docs:
+            total = sum(len(r.tf) for r in rows)
+            # avg(length(tsv)) is numeric in Postgres; the same value as a float.
+            avg = float(Decimal(total) / Decimal(len(rows))) if rows else None
+            n, avgdl = await _corpus_stats_for(
+                cast_session(None), stats_key, None, [], at_least=max(len(docs), *doc_freq.values(), 0),
+                computed=(len(rows), avg),
+            )
+            scores = kw.bm25_scores(lexemes, docs, corpus_size=n, avg_doc_len=avgdl, doc_freq=doc_freq)
+    return scores, _fuzzy_in_memory(rows, kw.fuzzy_candidates(word_lex, doc_freq))
+
+
+def _f32(x: float) -> float:
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def _fuzzy_in_memory(rows: list[vp.Row], words: list[str]) -> list[str]:
+    """_fuzzy_order over a member pack's rows: per word, the rows with word_similarity at
+    FUZZY_MIN_SIMILARITY or more (and ``<%``), best FUZZY_TOP by (similarity, id)."""
+    if not words:
+        return []
+    fuzzy_best: dict[str, float] = {}
+    for word in words:
+        wt = trgm.trigrams(word)
+        # A multi-byte trigram is kept as its hashed form, which no substring test can find:
+        # count it as present, so the filter below never drops a row Postgres would keep.
+        plain = [t for t in wt if not t.startswith("0x")]
+        hashed = len(wt) - len(plain)
+        hits: list[tuple[float, str]] = []
+        for r in rows:
+            if r._padded is None:
+                r._padded = trgm.padded_words(r.content)
+            # word_similarity <= (the word's trigrams found anywhere in the text) / (its
+            # trigrams), as float4 (pg_trgm's arithmetic), so this skips no true match.
+            found = hashed + sum(1 for t in plain if t in r._padded)
+            if _f32(found / max(len(wt), 1)) < trgm.WORD_SIMILARITY_THRESHOLD:
+                continue
+            if r._prepared is None:
+                r._prepared = trgm.prepare(r.content)
+            if not trgm.word_similarity_op(word, r._prepared):
+                continue
+            sim = trgm.word_similarity(word, r._prepared)
+            if sim >= FUZZY_MIN_SIMILARITY:
+                hits.append((sim, r.id))
+        hits.sort(key=lambda h: (-h[0], h[1]))
+        for sim, rid in hits[:FUZZY_TOP]:
+            fuzzy_best[rid] = max(fuzzy_best.get(rid, 0.0), sim)
+    return kw.ranked(fuzzy_best)
+
+
+async def _message_candidates(
+    db: AsyncSession,
+    workspace_name: str,
+    observed: str,
+    qv: QueryVector | list[float] | None,
+    ref: dt.datetime,
+    cutoff: dt.datetime | None,
+    lexemes: list[str],
+    word_lex: dict[str, str],
+) -> dict[str, float]:
+    """The fused scores of the member's messages (see _message_scores)."""
+    return (await _message_scores(db, workspace_name, observed, qv, ref, cutoff, lexemes, word_lex))[0]
+
+
+async def _message_scores(
+    db: AsyncSession,
+    workspace_name: str,
+    observed: str,
+    qv: QueryVector | list[float] | None,
+    ref: dt.datetime,
+    cutoff: dt.datetime | None,
+    lexemes: list[str],
+    word_lex: dict[str, str],
+) -> tuple[dict[str, float], dict[str, vp.Row] | None]:
+    """(fused scores, the member's message rows by id when they came from the member pack)."""
+    qv = qv if isinstance(qv, QueryVector) else QueryVector(qv)
+    M = models.Message
+    before = cutoff if cutoff is not None else ref + dt.timedelta(microseconds=1)
+    where = _message_where(workspace_name, observed, before)
+    stats_key = ("messages", models.scoped_tenant_id(), workspace_name, observed)
+    if settings.TEMPORAL.VECTOR_PACK:
+        view = await _pack_view(db, vp.MESSAGE, workspace_name, "", observed)
+        if view is not None:
+            before_us = vp.us(before)
+            assert before_us is not None
+            eligible = [r for r in view.rows() if r.created < before_us]
+            kw_ranks = await _keyword_in_memory(eligible, lexemes, word_lex, stats_key)
+            vector: list[str] = []
+            embedding = await qv.get()
+            if embedding is not None:
+                ids = {r.id for r in eligible}
+                top = await vp.vector_list(db, view, ids, embedding, VECTOR_TOP * 2)
+                vector = list(dict.fromkeys(rid for rid, _ in top))[:VECTOR_TOP]
+            vp.counts["message_pack"] += 1
+            return fuse(vector, kw_ranks[0], kw_ranks[1]), view.by_id()
+    bm25, fuzzy_order = await _keyword_ranks(
+        db, M.public_id, M.content, stored_tsv(M), where, lexemes, word_lex, stats_key=stats_key,
+    )
+    # The vector list last (see _fact_side).
+    vector = []
+    embedding = await qv.get()
     if embedding is not None:
         E = models.MessageEmbedding
         dist = E.embedding.cosine_distance(embedding)
@@ -514,15 +751,11 @@ async def _message_candidates(
                 E.workspace_name == workspace_name,
                 E.peer_name == observed,
             )
-            .order_by(dist + 0, E.message_id)
+            .order_by(dist + 0, E.message_id.collate("C"))
             .limit(VECTOR_TOP * 2)
         )
         vector = list(dict.fromkeys(str(r[0]) for r in rows.all()))[:VECTOR_TOP]
-    bm25, fuzzy_order = await _keyword_ranks(
-        db, M.public_id, M.content, stored_tsv(M), where, lexemes, word_lex,
-        stats_key=("messages", models.scoped_tenant_id(), workspace_name, observed),
-    )
-    return fuse(vector, bm25, fuzzy_order)
+    return fuse(vector, bm25, fuzzy_order), None
 
 
 # Recalls of this process that hold a second connection now (the message side).
@@ -560,12 +793,12 @@ async def _message_side(
     budget_ms: int | None,
     workspace_name: str,
     observed: str,
-    embedding: list[float] | None,
+    qv: QueryVector | list[float] | None,
     ref: dt.datetime,
     skip: int,
     lexemes: list[str],
     word_lex: dict[str, str],
-) -> dict[str, float]:
+) -> tuple[dict[str, float], dict[str, vp.Row] | None]:
     """The recent-window cutoff and the message candidates on their own connection.
     ``budget_ms`` is the time the recall has left (None: the timeout is disabled)."""
     if budget_ms is not None and budget_ms <= 0:
@@ -573,7 +806,7 @@ async def _message_side(
     async with search_db("peers.context.hybrid.messages", budget_ms=budget_ms or 0) as raw_db:
         db = cast_session(BoundedSession(raw_db))
         cutoff = await _recent_cutoff(db, workspace_name, observed, ref, skip)
-        return await _message_candidates(db, workspace_name, observed, embedding, ref, cutoff, lexemes, word_lex)
+        return await _message_scores(db, workspace_name, observed, qv, ref, cutoff, lexemes, word_lex)
 
 
 async def hybrid_peer_context(
@@ -582,13 +815,15 @@ async def hybrid_peer_context(
     observer: str,
     observed: str,
     query: str,
-    embedding: list[float] | None,
+    embedding: list[float] | Awaitable[list[float] | None] | None,
     reference_time: dt.datetime | None = None,
     max_tokens: int | None = None,
     skip_recent_messages: int | None = None,
     tuning: dict[str, Any] | None = None,
 ) -> str:
-    """The rendered memories for ``query``: see the module docstring."""
+    """The rendered memories for ``query``: see the module docstring. ``embedding`` may be
+    the embedding call still in flight (QueryVector)."""
+    qv = QueryVector(embedding)
     tt = TimeTuning.parse(tuning)
     budget = max_tokens or settings.TEMPORAL.DEFAULT_MAX_TOKENS
     skip = settings.TEMPORAL.SKIP_RECENT_MESSAGES if skip_recent_messages is None else skip_recent_messages
@@ -612,21 +847,21 @@ async def hybrid_peer_context(
         if settings.TEMPORAL.CONTEXT_PARALLEL and _take_second_connection():
             message_side = asyncio.create_task(
                 _message_side(
-                    search_time_left_ms(raw_db), workspace_name, observed, embedding, ref, skip, lexemes, word_lex
+                    search_time_left_ms(raw_db), workspace_name, observed, qv, ref, skip, lexemes, word_lex
                 )
             )
             # A done callback runs however the task ends, also when it is cancelled before it starts.
             message_side.add_done_callback(_free_second_connection)
         try:
-            fact_scores = await _fact_candidates(
-                db, workspace_name, observer, observed, query, embedding, ref, lexemes, word_lex
+            fact_scores, fact_rows = await _fact_side(
+                db, workspace_name, observer, observed, qv, ref, lexemes, word_lex
             )
             if message_side is not None:
-                msg_scores = await message_side
+                msg_scores, msg_rows = await message_side
             else:
                 cutoff = await _recent_cutoff(db, workspace_name, observed, ref, skip)
-                msg_scores = await _message_candidates(
-                    db, workspace_name, observed, embedding, ref, cutoff, lexemes, word_lex
+                msg_scores, msg_rows = await _message_scores(
+                    db, workspace_name, observed, qv, ref, cutoff, lexemes, word_lex
                 )
         except BaseException:
             if message_side is not None and not message_side.done():
@@ -634,7 +869,9 @@ async def hybrid_peer_context(
                 await asyncio.gather(message_side, return_exceptions=True)
             raise
 
-        facts, messages = await _load_items(db, workspace_name, fact_scores, msg_scores, words)
+        facts, messages = await _load_items(
+            db, workspace_name, fact_scores, msg_scores, words, fact_rows, msg_rows
+        )
 
     return _select_and_render(facts, messages, budget, ref, observed, tt, past)
 
@@ -654,11 +891,11 @@ async def _overview_scores(
     derived = await db.execute(
         select(D.id)
         .where(*where, D.times_derived > 1)
-        .order_by(D.times_derived.desc(), said.desc().nulls_last(), D.id)
+        .order_by(D.times_derived.desc(), said.desc().nulls_last(), D.id.collate("C"))
         .limit(OVERVIEW_FACTS)
     )
     recent = await db.execute(
-        select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id).limit(OVERVIEW_FACTS)
+        select(D.id).where(*where).order_by(said.desc().nulls_last(), D.id.collate("C")).limit(OVERVIEW_FACTS)
     )
     fact_scores = kw.rrf([[str(r[0]) for r in derived.all()], [str(r[0]) for r in recent.all()]])
     newest = await db.execute(
@@ -705,38 +942,57 @@ async def _load_items(
     fact_scores: dict[str, float],
     msg_scores: dict[str, float],
     words: list[str],
+    fact_rows: dict[str, vp.Row] | None = None,
+    msg_rows: dict[str, vp.Row] | None = None,
 ) -> tuple[dict[str, Item], dict[str, Item]]:
     """The ranked facts and messages as Items: a kept superseded fact brings its successor,
-    a message knows which facts cite it, and messages carry MESSAGE_WEIGHT."""
+    a message knows which facts cite it, and messages carry MESSAGE_WEIGHT. ``fact_rows`` /
+    ``msg_rows``: the member pack's rows, when the scores came from it (the same fields, in
+    the same id order, with no read)."""
     D = models.Document
     fact_ids = kw.ranked(fact_scores)[:150]
     facts: dict[str, Item] = {}
-    if fact_ids:
+    missing: list[str] = []
+    if fact_ids and fact_rows is not None:
+        for rid in sorted(fact_ids):
+            facts[rid] = _fact_item(fact_rows[rid], fact_scores[rid])
+        missing = sorted({f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts})
+        for rid in [m for m in missing if m in fact_rows]:
+            facts[rid] = _fact_item(fact_rows[rid], 0.0)
+        # A successor outside this member's live facts is read as the SQL path reads it.
+        missing = [m for m in missing if m not in fact_rows]
+    elif fact_ids:
         rows = await db.execute(
             select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
                 D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(fact_ids)
-            ).order_by(D.id)  # id order: items with equal scores keep one order (select_items is stable)
+            ).order_by(D.id.collate("C"))  # id order: items with equal scores keep one order (select_items is stable)
         )
         for rid, content, said_at, valid_to, sup, valid_from in rows.all():
             facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid],
                               _aware(valid_to), sup, valid_from=_aware(valid_from))
         # A superseded fact is shown with its successor, so the reader sees what replaced it.
         missing = [f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts]
-        if missing:
-            rows = await db.execute(
-                select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
-                    D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
-                    D.id.in_(missing), D.deleted_at.is_(None),
-                ).order_by(D.id)
-            )
-            for rid, content, said_at, valid_to, sup, valid_from in rows.all():
-                facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
-                                  _aware(valid_to), sup, valid_from=_aware(valid_from))
+    if missing:
+        rows = await db.execute(
+            select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
+                D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
+                D.id.in_(missing), D.deleted_at.is_(None),
+            ).order_by(D.id.collate("C"))
+        )
+        for rid, content, said_at, valid_to, sup, valid_from in rows.all():
+            facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
+                              _aware(valid_to), sup, valid_from=_aware(valid_from))
 
     M = models.Message
     msg_ids = kw.ranked(msg_scores)[:100]
     messages: dict[str, Item] = {}
-    if msg_ids:
+    if msg_ids and msg_rows is not None:
+        for pid in sorted(msg_ids):
+            r = msg_rows[pid]
+            messages[pid] = Item("message", pid, kw.snippet(r.content, words, MESSAGE_SNIPPET_CHARS),
+                                 vp.at(r.created), msg_scores[pid] * MESSAGE_WEIGHT,
+                                 cited_by=frozenset(r.cited_by))
+    elif msg_ids:
         # The rows and the facts that cite each one, in one statement.
         C = models.ConclusionSourceMessage
         cited_by = (
@@ -748,7 +1004,7 @@ async def _load_items(
         rows = await db.execute(
             select(M.public_id, M.content, M.created_at, cited_by).where(
                 M.tenant_id == models.scoped_tenant_id(), M.workspace_name == workspace_name, M.public_id.in_(msg_ids)
-            ).order_by(M.public_id)
+            ).order_by(M.public_id.collate("C"))
         )
         for pid, content, created_at, cites in rows.all():
             messages[pid] = Item("message", pid, kw.snippet(content, words, MESSAGE_SNIPPET_CHARS),
@@ -770,13 +1026,21 @@ def _select_and_render(
     return render_within(chosen, ref, peer, tt, budget)
 
 
+def _fact_item(r: vp.Row, score: float) -> Item:
+    return Item("fact", r.id, r.content, vp.from_us(r.said), score,
+                vp.from_us(r.valid_to), r.superseded_by, valid_from=vp.from_us(r.valid_from))
+
+
+_time_span = functools.lru_cache(maxsize=16384)(temporal.time_span)
+
+
 def _span(item: Item, ref: dt.datetime) -> temporal.Span | None:
     """The span a fact is about (``temporal.time_span``), from its text and the day it was
     said in the user's zone. The stored ``valid_from`` is the write-time resolver's one day in
     UTC terms: it stays for supersede and is not used here."""
     if item.kind != "fact" or item.said_at is None:
         return None
-    return temporal.time_span(item.text, local_day(item.said_at, ref))
+    return _time_span(item.text, local_day(item.said_at, ref))
 
 
 def _today(ref: dt.datetime) -> dt.date:

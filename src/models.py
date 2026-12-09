@@ -18,6 +18,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
     Table,
     UniqueConstraint,
@@ -229,6 +230,90 @@ class TemporalRunSlot(Base):
     slot: Mapped[int] = mapped_column(Integer, primary_key=True)
     token: Mapped[str | None] = mapped_column(TEXT, nullable=True)
     until: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+
+
+class VectorPack(Base):
+    """sam-temporal: one segment of a member's pack for recall (src/crud/vector_pack.py).
+    kind "fact": the (observer, observed) collection's live facts; kind "message": observed's
+    live messages ("" observer) with their embedding rows. Per segment: ``item_ids`` the rows,
+    ``meta`` what recall reads of each row (JSON), ``vec_ids``/``vec_rows`` the vectors and the
+    row each belongs to, ``vecs`` int16 at full dimension with a float32 ``scales`` and the
+    float32 norm of each vector's rounding error ``resid``. ``wm_xid``: every transaction
+    below it had committed when the pack was read (vector_pack_changes at or above it are
+    re-read). ``version`` changes whenever the segment's rows are rewritten."""
+
+    __tablename__: str = "vector_packs"
+    tenant_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    workspace_name: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    kind: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    observer: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    observed: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    seg: Mapped[int] = mapped_column(Integer, primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, nullable=False)
+    nv: Mapped[int] = mapped_column(Integer, nullable=False)
+    dims: Mapped[int] = mapped_column(Integer, nullable=False)
+    item_ids: Mapped[list[str]] = mapped_column(ARRAY(TEXT), nullable=False)
+    vec_ids: Mapped[list[str]] = mapped_column(ARRAY(TEXT), nullable=False)
+    vec_rows: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    vecs: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    scales: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    resid: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    meta: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    wm_xid: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    built_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class VectorPackKey(Base):
+    """sam-temporal: a member pack that exists or is being built. Written and committed before the
+    member's first pack is read."""
+
+    __tablename__: str = "vector_pack_keys"
+    tenant_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    workspace_name: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    kind: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    observer: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    observed: Mapped[str] = mapped_column(TEXT, primary_key=True)
+
+
+class VectorPackChange(Base):
+    """sam-temporal: a row a write touched, for the member packs (written by triggers; see
+    migration d8f2b6a4c1e7). ``xid``: the writing transaction."""
+
+    __tablename__: str = "vector_pack_changes"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    workspace_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observer: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observed: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    xid: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    changed_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    __table_args__ = (
+        Index("ix_vector_pack_changes_key_xid", "tenant_id", "workspace_name", "kind", "observer", "observed", "xid"),
+        Index("ix_vector_pack_changes_changed_at", "changed_at"),
+    )
+
+
+class VectorPackParentChange(Base):
+    """sam-temporal: a workspace, peer or session tombstoned, restored or deleted (triggers)."""
+
+    __tablename__: str = "vector_pack_parent_changes"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    workspace_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    xid: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    changed_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
+    )
+    __table_args__ = (Index("ix_vector_pack_parent_changes_ws_xid", "tenant_id", "workspace_name", "xid"),)
 
 
 @final
@@ -740,6 +825,14 @@ class MessageEmbedding(Base, TenantPartitioned):
         # and tenant-bound — but the reconciler alone settles the column order.
         # endregion
         Index("ix_message_embeddings_message_tenant", "message_id", "tenant_id"),
+        # Recall reads the rows written after a member's vector pack was built (vector_pack).
+        Index(
+            "ix_message_embeddings_peer_created",
+            "tenant_id",
+            "workspace_name",
+            "peer_name",
+            "created_at",
+        ),
         # No HNSW index on embedding (revision f3a7c1e9d2b4): every read filters on one workspace
         # and sorts exactly, and the index slowed each embedding write-back. The index below holds
         # only the pending rows, for the cross-tenant reads of the reconciler. Thus it has no
