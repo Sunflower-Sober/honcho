@@ -30,12 +30,14 @@ from typing import Any
 from sqlalchemy import DateTime, case, cast, func, select
 
 from src import models
+from src.utils.time_bounds import bounded
 
 SAID_UNKNOWN_KEY = "said_at_unknown"
 UNKNOWN_LABEL = "date unknown"
 
-# The form format_datetime_utc writes (and other full ISO timestamps with a zone).
-ISO_TIMESTAMP_RE = r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}(:?\d{2})?)$"
+# The form format_datetime_utc writes (and other full ISO timestamps with a zone), years
+# 1000 to 8999 (src/utils/time_bounds.py): an older or later year is not a said time.
+ISO_TIMESTAMP_RE = r"^[1-8]\d{3}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}(:?\d{2})?)$"
 _ISO = re.compile(ISO_TIMESTAMP_RE)
 
 
@@ -47,11 +49,11 @@ def metadata_said_at(metadata: dict[str, Any] | None) -> dt.datetime | None:
     """Rule 3: ``message_created_at`` when it is a full ISO timestamp (as the SQL form reads it)."""
     raw = (metadata or {}).get("message_created_at")
     if isinstance(raw, dt.datetime):
-        return _aware(raw)
+        return bounded(_aware(raw))
     if not isinstance(raw, str) or not _ISO.match(raw.strip()):
         return None
     try:
-        return _aware(dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00")))
+        return bounded(_aware(dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))))
     except ValueError:
         return None
 
@@ -89,8 +91,10 @@ def fact_said_at(D: Any = models.Document) -> Any:
     """SQL: the rule (module docstring). NULL when the said time is unknown. Order by it with
     ``.desc().nulls_last()``: Postgres puts NULLs first in a descending order."""
     raw = D.internal_metadata["message_created_at"].astext
-    # Only a full ISO timestamp is cast, so a malformed value never fails the recall.
-    meta = case((raw.op("~")(ISO_TIMESTAMP_RE), cast(raw, DateTime(timezone=True))), else_=None)
+    # Only a full ISO timestamp that Postgres can read is cast, so a malformed value (or one
+    # the regex lets through, such as 2024-02-31 or hour 99) never fails the recall.
+    castable = raw.op("~")(ISO_TIMESTAMP_RE) & func.pg_input_is_valid(raw, "timestamptz")
+    meta = case((castable, cast(raw, DateTime(timezone=True))), else_=None)
     known = func.coalesce(D.recorded_at, cited_said_at(D), meta)
     return case((D.internal_metadata.has_key(SAID_UNKNOWN_KEY), None), else_=known)
 

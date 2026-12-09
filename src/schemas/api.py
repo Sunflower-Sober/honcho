@@ -37,6 +37,7 @@ from src.utils.scopes import (
     is_scope_peer_name,
     scope_name_from_peer,
 )
+from src.utils.time_bounds import ApiDatetime
 from src.utils.types import DocumentLevel
 from src.utils.work_unit import TASK_TYPES
 
@@ -476,7 +477,7 @@ class MessageCreate(MessageBase):
     peer_name: str = Field(alias="peer_id")
     metadata: _SanitizedMetadata | None = None
     configuration: MessageConfiguration | None = None
-    created_at: datetime.datetime | None = None
+    created_at: ApiDatetime | None = None
 
     _encoded_message: list[int] = PrivateAttr(default=[])
 
@@ -535,7 +536,7 @@ class MessageUploadCreate(BaseModel):
     peer_id: str = Field(..., description="ID of the peer creating the message")
     metadata: _SanitizedMetadata | None = None
     configuration: MessageConfiguration | None = None
-    created_at: datetime.datetime | None = None
+    created_at: ApiDatetime | None = None
 
     model_config = ConfigDict(populate_by_name=True)  # pyright: ignore
 
@@ -598,10 +599,10 @@ class IngestRecordCreate(BaseModel):
         + " identified by a hash of its content, so only identical content dedups;"
         + " sources whose records can change must send it.",
     )
-    revised_at: datetime.datetime | None = Field(
+    revised_at: ApiDatetime | None = Field(
         default=None, description="When the source last changed this record"
     )
-    created_at: datetime.datetime = Field(..., description="The source's timestamp")
+    created_at: ApiDatetime = Field(..., description="The source's timestamp")
     container: IngestContainer | None = Field(
         default=None, description="Where the record lives; omit for a standalone record"
     )

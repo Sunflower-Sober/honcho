@@ -191,8 +191,8 @@ async def test_every_recall_date_is_the_date_the_member_said_it(
 
     await check("before supersede")
     with monkeypatch.context() as mp:  # mid-backlog: one run of a few rows
-        mp.setattr(T, "PENDING_LIMIT", shape["mid_rows"])
-        mp.setattr(T, "MAX_RUNS", 1)
+        mp.setattr(app_settings.TEMPORAL, "SUPERSEDE_ROWS_PER_CALL", shape["mid_rows"])
+        mp.setattr(T, "max_runs", lambda: 1)
         await T.apply_temporal_backlog(m.ws, observer="u", observed="u")
     await check("mid-backlog")
     await T.apply_temporal_backlog(m.ws, observer="u", observed="u")

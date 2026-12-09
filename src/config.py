@@ -1435,6 +1435,11 @@ class TemporalSettings(HonchoSettings):
     # given back. A pass that finds every slot taken leaves its rows pending for the sweep
     # (SWEEP_INTERVAL_SECONDS), which runs up to this many collections at once.
     MAX_CONCURRENT_RUNS: Annotated[int, Field(ge=0, le=1000)] = 2
+    # Pending rows one supersede run reads and judges in one LLM call: every backlog pass, the sweep
+    # and a bulk import go through the same run. Small values also need rows created in said order:
+    # runs take the oldest created_at first. A pass still covers up to PASS_ROWS rows, so a smaller
+    # value means more runs (and LLM calls) per pass.
+    SUPERSEDE_ROWS_PER_CALL: Annotated[int, Field(ge=1, le=100)] = 100
     # Bench only (synthetic data): append one JSON line per supersede run (its new and old facts
     # with text, the closes) and per pass that found the lease busy or no slot, to this file.
     # Never set in production: the lines hold fact text.

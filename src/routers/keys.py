@@ -1,4 +1,3 @@
-import datetime
 import logging
 from typing import Annotated
 
@@ -13,6 +12,7 @@ from src.security import (
     require_auth,
     scope_requires_workspace,
 )
+from src.utils.time_bounds import ApiDatetime
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ async def create_key(
     session_id: str | None = Query(
         None, description="ID of the session to scope the key to"
     ),
-    expires_at: datetime.datetime | None = None,
+    expires_at: ApiDatetime | None = None,
     scope_id: Annotated[
         str | None,
         Query(

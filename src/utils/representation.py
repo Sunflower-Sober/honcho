@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from src import models
 from src.utils.formatting import parse_datetime_iso
+from src.utils.time_bounds import in_range
 
 logger = logging.getLogger(__name__)
 
@@ -785,12 +786,13 @@ def _safe_datetime_from_metadata(
 
     if isinstance(message_created_at, str):
         try:
-            return _strip_microseconds_and_timezone(
-                parse_datetime_iso(message_created_at)
-            )
+            parsed = parse_datetime_iso(message_created_at)
         except ValueError:
             return _strip_microseconds_and_timezone(fallback_datetime)
+        if in_range(parsed):
+            return _strip_microseconds_and_timezone(parsed)
+        return _strip_microseconds_and_timezone(fallback_datetime)
 
-    if isinstance(message_created_at, datetime):
+    if isinstance(message_created_at, datetime) and in_range(message_created_at):
         return _strip_microseconds_and_timezone(message_created_at)
     return _strip_microseconds_and_timezone(fallback_datetime)

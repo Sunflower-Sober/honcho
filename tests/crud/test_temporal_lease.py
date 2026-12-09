@@ -315,7 +315,9 @@ async def test_a_row_that_failed_does_not_hold_back_newer_rows(
         "'temporal_attempts', 1, 'temporal_not_before', extract(epoch from now()) + 600) WHERE id = :i"),
         {"i": stuck})
     await db_session.commit()
-    monkeypatch.setattr(T, "PENDING_LIMIT", 1)
+    from src.config import settings
+
+    monkeypatch.setattr(settings.TEMPORAL, "SUPERSEDE_ROWS_PER_CALL", 1)
     await run_once(ws, o, u)
     s = await state(db_session, [stuck, newer])
     assert s[newer][0] is False and s[stuck][0] is True  # the newer row went first
@@ -445,10 +447,10 @@ async def test_more_than_a_batch_pending_and_a_failed_batch_keep_time_order(
     await add_fact(db_session, ws, "user eats breakfast", unit(0), processed=True)
     await add_fact(db_session, ws, "user lives in York", unit(3, 0.0, 4), processed=True)
     lives = await add_fact(db_session, ws, "user lives in Hull now", unit(3, 0.05, 4), processed=False, age_min=400)
-    for k in range(T.PENDING_LIMIT - 1):  # the rest of the first batch: all judged, all fail
+    for k in range(T.rows_per_call() - 1):  # the rest of the first batch: all judged, all fail
         await add_fact(db_session, ws, f"user eats breakfast at {k}", unit(0, 0.1 + k / 1000), processed=False,
                        age_min=399 - k)
-    for k in range(T.PENDING_LIMIT - 1):  # a second batch of newer rows
+    for k in range(T.rows_per_call() - 1):  # a second batch of newer rows
         await add_fact(db_session, ws, f"user eats lunch at {k}", unit(0, 0.2 + k / 1000), processed=False,
                        age_min=250 - k)
     moved = await add_fact(db_session, ws, "user moved to Leeds", unit(3, 0.1, 4), processed=False, age_min=100)
@@ -608,7 +610,7 @@ async def test_a_multi_run_pass_gives_its_slot_back_between_runs(
     from src.config import settings
 
     monkeypatch.setattr(settings.TEMPORAL, "MAX_CONCURRENT_RUNS", 1)
-    monkeypatch.setattr(T, "PENDING_LIMIT", 1)
+    monkeypatch.setattr(settings.TEMPORAL, "SUPERSEDE_ROWS_PER_CALL", 1)
     ws, o, u = await make_collection(db_session)
     await add_fact(db_session, ws, "user swims on Monday", unit(0), processed=True)
     for k in range(3):

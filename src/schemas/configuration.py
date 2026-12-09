@@ -19,6 +19,7 @@ from pydantic import (
 
 from src.config import settings
 from src.utils.sanitization import strip_nul
+from src.utils.time_bounds import checked
 from src.utils.tokens import estimate_tokens
 
 
@@ -334,6 +335,7 @@ class SessionPeerConfigInput(SessionPeerConfig):
             v = v.replace(tzinfo=datetime.UTC)
         # A future join time would hide every message until then. The leeway
         # absorbs clock skew for a client that sends its own "now".
+        checked(v)
         if v > datetime.datetime.now(datetime.UTC) + _JOINED_AT_SKEW:
             raise ValueError("joined_at must not be in the future")
         return v

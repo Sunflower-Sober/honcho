@@ -41,6 +41,7 @@ from src.utils.said_time import fact_said_at
 from src.utils.sanitization import strip_nul
 from src.utils.scopes import is_scope_peer_name
 from src.utils.summarizer import get_recent_peer_summaries
+from src.utils.time_bounds import RANGE_TEXT, in_range
 from src.utils.types import ToolResult, embedding_call_purpose, get_current_iteration
 
 logger = logging.getLogger(__name__)
@@ -2226,9 +2227,14 @@ def _parse_date(date_str: str | None, param_name: str) -> datetime | None | str:
     if not date_str:
         return None
     try:
-        return datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
     except ValueError:
         return f"ERROR: Invalid {param_name} format '{date_str}'. Use ISO format (e.g., '2024-01-15')"
+    if not in_range(parsed):
+        return (
+            f"ERROR: {param_name} '{date_str}' is out of range: it must be {RANGE_TEXT}"
+        )
+    return parsed
 
 
 async def _handle_get_messages_by_date_range(

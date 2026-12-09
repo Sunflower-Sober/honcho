@@ -25,6 +25,7 @@ from sqlalchemy.types import Numeric
 from ..exceptions import FilterError
 from ..schemas.api import RESOURCE_NAME_PATTERN
 from .formatting import ILIKE_ESCAPE_CHAR, escape_ilike_pattern, parse_datetime_iso
+from .time_bounds import RANGE_TEXT, in_range
 from .types import DocumentLevel, VectorSyncState
 
 logger = getLogger(__name__)
@@ -224,6 +225,10 @@ def _coerce_operand(
             validated = _validate_datetime_string(value)
             if validated is None:
                 raise FilterError(f"Invalid datetime value: {value}")
+            if not in_range(validated):
+                raise FilterError(
+                    f"Datetime value {value} is out of range: it must be {RANGE_TEXT}"
+                )
             return validated
         raise FilterError(
             f"Invalid value for column '{column_name}': expected a datetime, got {type(value).__name__}"

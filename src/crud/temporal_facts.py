@@ -27,10 +27,11 @@ Runs after the deriver saves a batch, per observer collection:
 The deriver runs this once per peer's backlog, not after every batch (``more_work_pending``): while
 representation work for the same observed peer that was queued after this batch waits for a batch
 that has not started (more batches of this session, or another session's that no worker holds), it
-defers, and that later batch runs it over every pending row (in runs of PENDING_LIMIT, oldest said
-first, so a fact can be closed by a later one of the same backlog). Upstream makes one LLM call per
-batch; per batch this step made a second one. Deferring never strands rows: each deferral points at
-a batch that saves after the check and then runs the step.
+defers, and that later batch runs it over every pending row (in runs of
+TEMPORAL_SUPERSEDE_ROWS_PER_CALL rows, oldest said first by said_time.fact_said_at, not ingest time,
+so a fact can be closed by a later one of the same backlog). Upstream makes one LLM call per batch;
+per batch this step made a second one. Deferring never strands rows: each deferral points at a batch
+that saves after the check and then runs the step.
 
 The marker (``recorded_at``) is written last, in the same transaction as the closes, so a
 failed LLM call leaves the rows pending and the next batch for the collection retries
@@ -87,8 +88,18 @@ from src.utils.work_unit import construct_work_unit_key
 
 logger = logging.getLogger(__name__)
 
-PENDING_LIMIT = 100  # rows judged per LLM call; apply_temporal_backlog runs until none is left
-MAX_RUNS = 20  # LLM calls per backlog pass at most; the rest waits for the next batch
+PASS_ROWS = 2000  # rows one backlog pass covers at most; the rest waits for the next batch or the sweep
+
+
+def rows_per_call() -> int:
+    """Pending rows one run reads and judges in one LLM call (TEMPORAL_SUPERSEDE_ROWS_PER_CALL)."""
+    return settings.TEMPORAL.SUPERSEDE_ROWS_PER_CALL
+
+
+def max_runs() -> int:
+    """Runs (LLM calls) one backlog pass makes at most: PASS_ROWS whatever the rows per call, so a
+    smaller batch does not leave most of a backlog to the sweep. 20 at the default 100."""
+    return -(-PASS_ROWS // rows_per_call())
 VECTOR_CANDIDATES = 4
 # Cosine distance under which an old fact can be the one a new fact replaces. Wider than dedup
 # (near-identical) on purpose: "works at X" vs "quit X".
@@ -829,18 +840,27 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
     async with tracked_db("temporal.read", read_only=True) as db:
         live = live_document_row(workspace_name, peer_pair=(observer, observed))
         cited = said_time.cited_said_at(D)
-        base = (select(D.id, D.content, D.internal_metadata, D.created_at, D.embedding, cited, D.valid_to)
+        # Runs take rows in the order they were said (said_time.fact_said_at; a row with no said
+        # time last), not by ingest time: a bulk or parallel import creates facts out of said order,
+        # and a fact judged before the earlier value it replaces cannot close it (the later said one
+        # is never closed by the earlier).
+        said = said_time.fact_said_at(D)
+        base = (select(D.id, D.content, D.internal_metadata, D.created_at, D.embedding, cited, D.valid_to, said)
                 .where(D.tenant_id == tenant, D.workspace_name == workspace_name, live, D.recorded_at.is_(None))
-                .limit(PENDING_LIMIT))
-        # time order; a fixed order, so ties never change the run
-        ready = (await db.execute(base.where(~_waiting(D)).order_by(D.created_at, D.id))).all()
+                .limit(rows_per_call()))
+        # said order; a fixed order, so ties never change the run
+        ready = (await db.execute(base.where(~_waiting(D))
+                                  .order_by(said.asc().nulls_last(), D.created_at, D.id))).all()
         if not ready:
             return result
         # Rows waiting after a failed run, said before the last ready row: candidates only, the
-        # nearest in time first.
-        waiting = (await db.execute(base.where(_waiting(D), D.created_at <= ready[-1][3])
-                                    .order_by(D.created_at.desc(), D.id.desc()))).all()
-        rows = [(*r, False) for r in ready] + [(*r, True) for r in waiting]
+        # nearest in time first. When the run ends with rows of no said time, every waiting row
+        # comes before them.
+        last_said = ready[-1][7]
+        before = said <= last_said if last_said is not None else literal(True)
+        waiting = (await db.execute(base.where(_waiting(D), before)
+                                    .order_by(said.desc().nulls_last(), D.created_at.desc(), D.id.desc()))).all()
+        rows = [(*r[:7], False) for r in ready] + [(*r[:7], True) for r in waiting]
         pending: list[Pending] = []
         attempts: dict[str, int] = {}
         timeouts: dict[str, int] = {}
@@ -1149,18 +1169,19 @@ async def _has_pending(workspace_name: str, observer: str, observed: str) -> boo
 
 
 async def apply_temporal_backlog(workspace_name: str, *, observer: str, observed: str) -> TemporalResult:
-    """apply_temporal until no pending row is left (at most MAX_RUNS runs), summed, under the
+    """apply_temporal until no pending row is left (at most max_runs() runs), summed, under the
     collection's lease. When another worker holds the lease this returns at once (``busy``,
     ``lock_wait_ms`` = the time to find that out). After a clean pass the holder looks for
     pending rows again once it has released the lease, so rows a busy worker saved meanwhile
     are taken. Each run takes a run slot (take_slot) and gives it back after the run. Every
-    other way out (a failed or lost run, no free slot, MAX_RUNS used up, a crash) leaves
+    other way out (a failed or lost run, no free slot, max_runs() used up, a crash) leaves
     pending rows to sweep_pending, which the deriver runs every few minutes."""
     total = TemporalResult()
     token = uuid.uuid4().hex  # the lease's token, and each run's slot token (renewed together)
     capped = settings.TEMPORAL.MAX_CONCURRENT_RUNS > 0
     runs = 0
-    while runs < MAX_RUNS:
+    limit, cap = rows_per_call(), max_runs()
+    while runs < cap:
         t0 = time.perf_counter()
         lease = await take_lease(workspace_name, observer, observed, token)
         total.lock_wait_ms += (time.perf_counter() - t0) * 1000
@@ -1169,7 +1190,7 @@ async def apply_temporal_backlog(workspace_name: str, *, observer: str, observed
             logger.info("temporal: lease busy for %s/%s, the holder takes these rows", observer, observed)
             break
         try:
-            while runs < MAX_RUNS:
+            while runs < cap:
                 # One run per slot: the slot goes back after each run, so one big backlog does
                 # not keep it from the other collections.
                 if capped and await take_slot(token) is None:
@@ -1187,7 +1208,7 @@ async def apply_temporal_backlog(workspace_name: str, *, observer: str, observed
                           "self_pairs", "cycles_skipped"):
                     setattr(total, f, getattr(total, f) + getattr(r, f))
                 total.closes += r.closes
-                if r.failed or r.processed < PENDING_LIMIT:
+                if r.failed or r.processed < limit:
                     total.failed = total.failed or r.failed
                     total.lease_lost = total.lease_lost or r.lease_lost
                     break

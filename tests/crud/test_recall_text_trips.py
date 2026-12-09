@@ -69,8 +69,10 @@ async def test_content_tsv_is_filled_on_insert_and_on_content_update(db_session:
         assert set(kw.parse_tsvector(tsv)) == {"chang", "synthet", "text"}, model.__name__
 
 
-async def _fuzzy_per_word(db: AsyncSession, ws: str, words: list[str]) -> list[str]:
-    """The per-word loop that _fuzzy_order replaced, with the same tie-break on id."""
+async def _fuzzy_per_word(db: AsyncSession, ws: str, words: list[str]) -> dict[str, float]:
+    """The per-word loop that _fuzzy_order replaced: each id's best similarity. Ties are cut
+    on id in the "C" collation, as _fuzzy_order cuts them; the database's default collation
+    orders "-", "_" and case differently, so a tie at the FUZZY_TOP cut could keep another id."""
     D = models.Document
     best: dict[str, float] = {}
     for word in words:
@@ -78,11 +80,11 @@ async def _fuzzy_per_word(db: AsyncSession, ws: str, words: list[str]) -> list[s
         rows = (await db.execute(
             select(D.id, sim)
             .where(D.workspace_name == ws, literal(word).op("<%")(D.content), sim >= hc.FUZZY_MIN_SIMILARITY)
-            .order_by(sim.desc(), D.id).limit(hc.FUZZY_TOP)
+            .order_by(sim.desc(), D.id.collate("C")).limit(hc.FUZZY_TOP)
         )).all()
         for rid, s in rows:
             best[str(rid)] = max(best.get(str(rid), 0.0), float(s))
-    return kw.ranked(best)
+    return best
 
 
 @pytest.mark.asyncio
@@ -92,7 +94,12 @@ async def test_fuzzy_statement_matches_the_per_word_loop(db_session: AsyncSessio
     words = ["sponser", "naltrexon", "meetngs", "zzzzqq"]
     got = await hc._fuzzy_order(db_session, D.id, D.content, [D.workspace_name == ws], words)
     assert got, "the misspelt words should match"
-    assert got == await _fuzzy_per_word(db_session, ws, words)
+    best = await _fuzzy_per_word(db_session, ws, words)
+    # Same ids, best score first. Ids with equal scores may come in any order between
+    # them, so the check is on (score, id) pairs, not on positions.
+    assert sorted(got) == sorted(best)
+    scores = [best[i] for i in got]
+    assert scores == sorted(scores, reverse=True)
     assert await hc._fuzzy_order(db_session, D.id, D.content, [D.workspace_name == ws], []) == []
 
 

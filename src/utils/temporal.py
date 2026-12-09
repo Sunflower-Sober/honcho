@@ -19,6 +19,8 @@ import datetime as dt
 import re
 from dataclasses import dataclass
 
+from src.utils.time_bounds import bounded, in_range
+
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 NUMBER_WORDS = {
     "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
@@ -104,45 +106,49 @@ def resolve(text: str, ref: dt.datetime | dt.date) -> list[Resolved]:
                 continue
             date: dt.date | None = None
             out_kind = "point"
-            if kind == "sober":
-                date = _minus(ref_date, _num(m.group(1)), m.group(2))
-                out_kind = "since"
-            elif kind == "sober_for":
-                date = _minus(ref_date, _num(m.group(2)), m.group(3))
-                out_kind = "since"
-            elif kind == "ago":
-                date = _minus(ref_date, _num(m.group(1)), m.group(2))
-            elif kind == "weekday":
-                target = WEEKDAYS.index(m.group(2).lower())
-                which = m.group(1).lower()
-                delta = (ref_date.weekday() - target) % 7
-                if which in ("last", "past"):
-                    date = ref_date - dt.timedelta(days=delta or 7)
-                elif which == "this":
-                    # The named day in the current Monday-to-Sunday week.
-                    date = ref_date + dt.timedelta(days=target - ref_date.weekday())
-                else:  # next
-                    ahead = (target - ref_date.weekday()) % 7
-                    date = ref_date + dt.timedelta(days=ahead or 7)
-            elif kind == "period":
-                unit = m.group(2).lower()
-                sign = -1 if m.group(1).lower() == "last" else 1
-                if unit == "week":
-                    monday = ref_date - dt.timedelta(days=ref_date.weekday())
-                    date = monday + dt.timedelta(weeks=sign)
-                elif unit == "month":
-                    date = _minus(ref_date.replace(day=1), -sign, "month")
-                else:
-                    date = dt.date(ref_date.year + sign, 1, 1)
-            elif kind == "dby":
-                date = ref_date - dt.timedelta(days=2)
-            elif kind == "yesterday":
-                date = ref_date - dt.timedelta(days=1)
-            elif kind == "tomorrow":
-                date = ref_date + dt.timedelta(days=1)
-            elif kind == "today":
-                date = ref_date
-            if date is None:
+            try:
+                if kind == "sober":
+                    date = _minus(ref_date, _num(m.group(1)), m.group(2))
+                    out_kind = "since"
+                elif kind == "sober_for":
+                    date = _minus(ref_date, _num(m.group(2)), m.group(3))
+                    out_kind = "since"
+                elif kind == "ago":
+                    date = _minus(ref_date, _num(m.group(1)), m.group(2))
+                elif kind == "weekday":
+                    target = WEEKDAYS.index(m.group(2).lower())
+                    which = m.group(1).lower()
+                    delta = (ref_date.weekday() - target) % 7
+                    if which in ("last", "past"):
+                        date = ref_date - dt.timedelta(days=delta or 7)
+                    elif which == "this":
+                        # The named day in the current Monday-to-Sunday week.
+                        date = ref_date + dt.timedelta(days=target - ref_date.weekday())
+                    else:  # next
+                        ahead = (target - ref_date.weekday()) % 7
+                        date = ref_date + dt.timedelta(days=ahead or 7)
+                elif kind == "period":
+                    unit = m.group(2).lower()
+                    sign = -1 if m.group(1).lower() == "last" else 1
+                    if unit == "week":
+                        monday = ref_date - dt.timedelta(days=ref_date.weekday())
+                        date = monday + dt.timedelta(weeks=sign)
+                    elif unit == "month":
+                        date = _minus(ref_date.replace(day=1), -sign, "month")
+                    else:
+                        date = dt.date(ref_date.year + sign, 1, 1)
+                elif kind == "dby":
+                    date = ref_date - dt.timedelta(days=2)
+                elif kind == "yesterday":
+                    date = ref_date - dt.timedelta(days=1)
+                elif kind == "tomorrow":
+                    date = ref_date + dt.timedelta(days=1)
+                elif kind == "today":
+                    date = ref_date
+            except (ValueError, OverflowError):
+                # "5000 years ago", "9999 days sober": no date Python (or the database) holds.
+                continue
+            if date is None or not in_range(date):
                 continue
             taken.append((m.start(), m.end()))
             found.append(Resolved(m.start(), m.end(), m.group(0), date, out_kind))
@@ -211,13 +217,17 @@ def absolute_dates(text: str, ref: dt.datetime | dt.date) -> list[dt.date]:
     for m in _ABS_DATE.finditer(text or ""):
         try:
             if m.group("iso"):
-                out.append(dt.date.fromisoformat(m.group("iso")))
-                continue
-            mon = _MONTHS[(m.group("m1") or m.group("m2"))[:3].lower()]
-            day = int(re.sub(r"\D", "", m.group("d1") or m.group("d2")))
-            year = m.group("y1") or m.group("y2")
-            if year:
-                out.append(dt.date(int(year), mon, day))
+                d = dt.date.fromisoformat(m.group("iso"))
+            else:
+                mon = _MONTHS[(m.group("m1") or m.group("m2"))[:3].lower()]
+                day = int(re.sub(r"\D", "", m.group("d1") or m.group("d2")))
+                year = m.group("y1") or m.group("y2")
+                if not year:
+                    continue
+                d = dt.date(int(year), mon, day)
+            # Year 0001 or 9999 in a fact's text is not a date a span can be built around.
+            if in_range(d):
+                out.append(d)
         except ValueError:
             continue
     return out
@@ -317,11 +327,12 @@ def parse_when(value: str | None) -> dt.datetime | None:
     for fmt, size in (("%Y-%m-%d", 10), ("%Y-%m", 7), ("%Y", 4)):
         if len(v) == size:
             try:
-                return dt.datetime.strptime(v, fmt).replace(tzinfo=dt.UTC)
+                return bounded(dt.datetime.strptime(v, fmt).replace(tzinfo=dt.UTC))
             except ValueError:
                 return None
     try:
         parsed = dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
+    # A model-written date outside years 1000-8999 is dropped, not stored (time_bounds.py).
+    return bounded(parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC))

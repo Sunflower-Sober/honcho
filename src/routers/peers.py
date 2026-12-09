@@ -1,7 +1,6 @@
 """FastAPI routes for peer resources and peer-scoped operations."""
 
 import asyncio
-import datetime
 import logging
 from contextlib import suppress
 from time import perf_counter
@@ -51,6 +50,7 @@ from src.utils.scopes import (
 )
 from src.utils.search import search
 from src.utils.sse import format_dialectic_sse_stream
+from src.utils.time_bounds import ApiDatetime
 from src.utils.types import embedding_call_purpose
 
 logger = logging.getLogger(__name__)
@@ -689,7 +689,7 @@ class PeerContextOptions(BaseModel):
     max_conclusions: int | None = Field(None, ge=1, le=100)
     retrieval: Literal["upstream", "hybrid"] | None = None
     # With the user's own UTC offset (not Z), recall shows days in the user's zone.
-    reference_time: datetime.datetime | None = None
+    reference_time: ApiDatetime | None = None
     max_tokens: int | None = Field(None, ge=1, le=20000)
     skip_recent_messages: int | None = Field(None, ge=0, le=200)
     # recall_tuning: knobs for how recalled facts show time (src/crud/hybrid_context.py TimeTuning).
@@ -895,7 +895,7 @@ async def get_peer_context(
         None,
         description="sam-temporal: 'hybrid' fuses vector, BM25 and fuzzy search over conclusions and the peer's past messages and renders them with their validity. Default: TEMPORAL_DEFAULT_RETRIEVAL.",
     ),
-    reference_time: datetime.datetime | None = Query(
+    reference_time: ApiDatetime | None = Query(
         None,
         description="sam-temporal: 'now' for ages and for which facts exist yet. Default: the peer's newest message.",
     ),
