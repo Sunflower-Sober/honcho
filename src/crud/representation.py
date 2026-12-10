@@ -200,6 +200,8 @@ class RepresentationManager:
         for obs, embedding in zip(all_observations, embeddings, strict=True):
             # NOTE: will add additional levels of reasoning in the future
             source_message_ids: list[str] | None = None
+            verify, verify_kind, verified_from = None, None, None
+            fact_kind, agreement_type, subject = None, None, None
             if isinstance(obs, DeductiveObservation):
                 obs_level = "deductive"
                 obs_content = obs.conclusion
@@ -209,11 +211,24 @@ class RepresentationManager:
                 obs_content = obs.content
                 obs_premises = None
                 source_message_ids = obs.source_message_ids or None
+                verify, verify_kind, verified_from = (
+                    obs.verify,
+                    obs.verify_kind,
+                    obs.verified_from,
+                )
+                fact_kind, agreement_type = obs.fact_kind, obs.agreement_type
+                subject = obs.subject
 
             metadata: schemas.DocumentMetadata = schemas.DocumentMetadata(
                 message_ids=message_ids,
                 premises=obs_premises,
                 message_created_at=format_datetime_utc(message_created_at),
+                verify=verify,
+                verify_kind=verify_kind,
+                verified_from=verified_from,
+                fact_kind=fact_kind,
+                agreement_type=agreement_type,
+                subject=subject,
             )
 
             documents_to_create.append(

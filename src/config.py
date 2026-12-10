@@ -1017,6 +1017,46 @@ class DeriverSettings(HonchoSettings):
 
     MODEL_CONFIG: ConfiguredModelSettings = Field(default_factory=_MODEL_CONFIG_DEFAULT)
 
+    # After each deriver pass, one call checks the new facts against the messages they cite and
+    # keeps, repairs (smallest edit to what the member said) or drops each one (deriver/verify.py).
+    # A fact that cites no message of the member is dropped without a call. When the call fails the
+    # facts are saved marked "pending" and a later pass checks them. Off: facts are saved as the
+    # deriver wrote them.
+    VERIFY_ENABLED: bool = True
+    # The verify call's model; unset uses MODEL_CONFIG.
+    VERIFY_MODEL_CONFIG: ConfiguredModelSettings | None = None
+    VERIFY_MAX_OUTPUT_TOKENS: Annotated[int, Field(default=2000, gt=0, le=16_000)] = 2000
+    # Facts left "pending" (the call failed) that one later pass checks, oldest first.
+    VERIFY_PENDING_BATCH: Annotated[int, Field(default=30, ge=0, le=500)] = 30
+    # Messages of the session before the batch that the verify call also sees (a batch can be a
+    # single message).
+    VERIFY_CONTEXT_MESSAGES: Annotated[int, Field(default=6, ge=0, le=50)] = 6
+    VERIFY_GROUP_MIN: Annotated[int, Field(default=8, ge=0, le=500)] = 8
+    VERIFY_GROUP_MAX_AGE_SECONDS: Annotated[int, Field(default=600, ge=0)] = 600
+    # sam-agreements: each deriver batch also lists agreements between the coach and the peer
+    # (how the peer wants to be spoken to, the coach's promises, tools made together), cited
+    # to both sides' messages and saved as explicit facts with fact_kind "agreement". The
+    # verify pass checks them in its own mode (both sides said it); supersede closes an
+    # agreement only by a newer agreement. Off: the deriver prompt and output are unchanged.
+    AGREEMENTS_ENABLED: bool = False
+    # L0 counts an agreement only when the peer asked for it or accepted in words; L3 (as before)
+    # also when they accepted by using it.
+    AGREEMENTS_LEVEL: Literal["L0", "L3"] = "L3"
+    # Each explicit fact gets a subject key in the deriver's output (the one-value thing it states:
+    # "job", "partner", "medication: sertraline"), saved in internal_metadata.subject; the prompt
+    # lists the peer's most used keys (SUBJECT_VOCABULARY) so the model reuses them. Off: the prompt
+    # and output are unchanged.
+    SUBJECT_KEYS: bool = False
+    # How far the deriver may go beyond the peer's words (deriver/prompts.py). L0: their words only
+    # (a "she" stays "she"); L1: also a person, date or amount that their own earlier messages
+    # settle; L2: L1 plus repeated occasions written as a count ("said on 3 occasions that ..."),
+    # never a trait; L3: the minimal prompt as before.
+    INFERENCE_LEVEL: Literal["L0", "L1", "L2", "L3"] = "L3"
+    # L1 and L2: earlier messages of the session shown to the deriver to settle who "she" is
+    # (not citable). 0: none.
+    CONTEXT_MESSAGES: Annotated[int, Field(default=6, ge=0, le=50)] = 6
+    SUBJECT_VOCABULARY: Annotated[int, Field(default=80, ge=0, le=500)] = 80
+
     # Whether to deduplicate documents when creating them
     DEDUPLICATE: bool = True
 
@@ -1394,6 +1434,14 @@ class TemporalSettings(HonchoSettings):
     # An OLD fact that reports a one-time event (a relapse, a move, a meeting that took place) is
     # never closed; it stays true as history.
     KEEP_EVENTS: bool = True
+    # One paragraph in the supersede prompt on states that change in other words (an amount, a plan
+    # carried out, an ability, a process stage, an arrangement that ended, a wish that turned
+    # around). Off: the prompt is unchanged.
+    SUPERSEDE_STATE_RULES: bool = False
+    # Supersede candidates start with up to this many current facts of the same subject key (nearest
+    # first, no distance limit), then the usual nearest, keyword, copy and child candidates. 0: off.
+    # The judge still decides every close.
+    SUPERSEDE_SUBJECT_CANDIDATES: Annotated[int, Field(ge=0, le=50)] = 0
     # Peer context with a search_query uses hybrid retrieval (vector + BM25 + trigram,
     # fused) and the temporal rendering. A request can still pick with ?retrieval=.
     DEFAULT_RETRIEVAL: Literal["upstream", "hybrid"] = "upstream"
@@ -1410,6 +1458,21 @@ class TemporalSettings(HonchoSettings):
     # of the pool is used for second connections; a recall beyond that reads one side after
     # the other (hybrid_context._second_connection_cap).
     CONTEXT_PARALLEL: bool = True
+    # A recalled fact carries a short verbatim span of the member message it cites, shown once per
+    # message, and a cited message is no longer left out of the candidates. Off: facts alone, and a
+    # message a kept fact cites is skipped.
+    RECALL_SOURCE: bool = False
+    RECALL_SOURCE_CHARS: Annotated[int, Field(ge=40, le=600)] = 160
+    # The fact levels hybrid recall may show (explicit, deductive, inductive, contradiction). Empty:
+    # every level, as before. ["explicit"] leaves the dreams' conclusions out of the block.
+    RECALL_LEVELS: list[str] = ["explicit", "inductive"]
+    # sam-agreements: hybrid and overview recall show up to this many current agreements
+    # between the coach and the peer (newest first) in their own section at the top, whatever
+    # the query. 0: agreements are ranked and shown as any other fact.
+    RECALL_AGREEMENTS: Annotated[int, Field(ge=0, le=50)] = 0
+    # Dream conclusions that RECALL_LEVELS lets through are shown in their own section, "Coach's
+    # notes, inferred ...", never among the facts the member said.
+    RECALL_DREAM_NOTES: bool = False
     # Recall reads each member's pack (src/crud/vector_pack.py): the member's facts and
     # messages in a few rows (int16 vectors, the stored tsvector counts, the shown fields),
     # plus the change log since the pack was read. Every list is ranked in memory with the
@@ -1589,6 +1652,26 @@ class DreamSettings(HonchoSettings):
     )
 
     ENABLED: bool = True
+    # Check each deductive or inductive conclusion a dream writes against its premises and the
+    # member messages they cite; keep, repair or drop it (deriver/verify.py).
+    VERIFY_ENABLED: bool = False
+    # Before a card write is saved, one call checks each new line against the member's own words
+    # (the closest facts and the messages they cite) and puts back the member's word for a person,
+    # relation or label where the line uses another one.
+    CARD_OWN_WORDS: bool = False
+    # What the peer card may rest on. L0 and L1: each line cites explicit facts ([id:...]); lines
+    # citing none are not saved; one check call keeps, repairs (to the member's words) or drops each
+    # line against the cited facts and their messages. L2: may also cite inductive patterns, written
+    # as counts. L3: as before (no citations).
+    CARD_LEVEL: Literal["L0", "L1", "L2", "L3"] = "L1"
+    # L2 makes the induction agent write only counts of occasions the member reported ("said on 3
+    # occasions that ..."), never traits; L3: as before.
+    INDUCTION_LEVEL: Literal["L2", "L3"] = "L2"
+    # The fact levels a dream's delete_observations may delete. Default: only the dreams' own
+    # conclusions. An explicit fact holds what the member said; a dream that infers it is out of
+    # date ("knowledge update") must not remove it. The supersede step closes such facts from the
+    # member's words and keeps them as history. Empty: every level (upstream behaviour).
+    DELETE_LEVELS: list[str] = ["deductive", "inductive", "contradiction"]
     DOCUMENT_THRESHOLD: Annotated[int, Field(default=50, gt=0, le=1000)] = 50
     IDLE_TIMEOUT_MINUTES: Annotated[int, Field(default=60, gt=0, le=1440)] = 60
     MIN_HOURS_BETWEEN_DREAMS: Annotated[int, Field(default=8, gt=0, le=72)] = 8

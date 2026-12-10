@@ -1190,8 +1190,31 @@ class Document(Base, TenantPartitioned):
             text("to_tsvector('english', content)"),
             postgresql_using="gin",
         ),
-        # Conclusions still waiting for the temporal step, for the deriver's sweep
-        # (sam-temporal fork, revision d5e1a7c3b9f2).
+        # Conclusions still waiting for the temporal step, for the deriver's sweep (sam-temporal
+        # fork, revision d5e1a7c3b9f2). Revision 9b3e5d7f1a2c: facts waiting for the verify check.
+        Index(
+            "ix_documents_verify_open",
+            "tenant_id",
+            "workspace_name",
+            "observer",
+            "observed",
+            "created_at",
+            postgresql_where=text(
+                "(internal_metadata ->> 'verify') IN ('pending', 'checking') AND deleted_at IS NULL"
+            ),
+        ),
+        # Revision a7d3e9c1f5b2: current facts by subject key.
+        Index(
+            "ix_documents_subject",
+            "tenant_id",
+            "workspace_name",
+            "observer",
+            "observed",
+            text("(internal_metadata ->> 'subject')"),
+            postgresql_where=text(
+                "(internal_metadata ->> 'subject') <> '' AND valid_to IS NULL AND deleted_at IS NULL"
+            ),
+        ),
         Index(
             "ix_documents_temporal_pending",
             "tenant_id",

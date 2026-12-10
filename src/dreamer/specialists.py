@@ -345,9 +345,29 @@ def peer_card_system_section(*, can_edit: bool) -> str:
             section tells the agent to send the complete list to
             `update_peer_card`.
     """
-    return _PEER_CARD_RULES + (
+    from src.config import settings  # noqa: PLC0415
+
+    level = settings.DREAM.CARD_LEVEL
+    cited = _PEER_CARD_CITED.get(level, "")
+    return _PEER_CARD_RULES + cited + (
         _PEER_CARD_WITH_EDITS if can_edit else _PEER_CARD_REWRITE_ONLY
     )
+
+
+# DREAM_CARD_LEVEL: what a card line may rest on, and its citations.
+_CARD_CITE_RULE = """
+
+### Stated facts only (cited)
+
+Every entry you add or write must end with the ids of the observations it rests on, as `[id:xxx]` copied from the observation results (for example `ATTRIBUTE: Works night shifts at the depot [id:abc123]`). The ids are removed before the card is saved. An entry is saved only when it cites {allowed}, and a check compares it with them: it may say no more than they say. So:
+- Write only what the target observee said. Never infer a trait, a feeling, a habit, a relation, an age or a role that the cited observations do not state.
+- Use the target observee's own word for a person, relation or label (partner, girlfriend, sponsor, "my ex"); never another (partner is not wife).
+- {patterns}"""
+_PEER_CARD_CITED = {
+    "L0": _CARD_CITE_RULE.format(allowed="at least one explicit observation", patterns="No habits or patterns unless the target observee stated them as such."),
+    "L1": _CARD_CITE_RULE.format(allowed="at least one explicit observation", patterns="No habits or patterns unless the target observee stated them as such."),
+    "L2": _CARD_CITE_RULE.format(allowed="at least one explicit or inductive observation", patterns="A pattern goes on the card only as the count of occasions the target observee reported (\"said on 3 occasions that ...\"), never as a trait."),
+}
 
 
 def custom_instructions_prompt(
@@ -1042,7 +1062,7 @@ Once you understand what's there, create observations and clean up:
 When the same fact has different values at different times:
 - "meeting Tuesday" [old] → "meeting moved to Thursday" [new]
 - Create a deductive update observation
-- DELETE the outdated observation immediately
+- DELETE an outdated deductive or inductive observation immediately (explicit observations hold what the peer said and cannot be deleted; the update observation stands beside them)
 
 ### Logical Implications
 Extract implicit information:
@@ -1075,7 +1095,7 @@ Use `create_observations_deductive`.
 3. Always include source_ids linking to the observations you're synthesizing
 4. Copy source_ids exactly from the [id:xxx] shown in observation results - `search_messages` results have no ID and cannot be cited; invented IDs are discarded
 5. Empty or missing source_ids will be rejected
-6. Delete outdated observations - don't leave duplicates
+6. Delete outdated deductive and inductive observations - don't leave duplicates (explicit ones cannot be deleted)
 7. Quality over quantity - fewer good deductions beat many weak ones
 8. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
@@ -1172,6 +1192,10 @@ class InductionSpecialist(BaseSpecialist):
     ) -> str:
         _ = observed
         _ = peer_card_enabled
+        from src.config import settings  # noqa: PLC0415
+
+        if settings.DREAM.INDUCTION_LEVEL == "L2":
+            return INDUCTION_COUNTS_PROMPT
         return """You are an inductive reasoning agent identifying patterns about the target observee.
 
 ## YOUR JOB
@@ -1266,6 +1290,32 @@ But follow the evidence - if you find patterns elsewhere, pursue those.
 {start}Remember: patterns need 2+ sources. Look for tendencies, preferences, and behavioral regularities.
 
 Go."""
+
+
+# DREAM_INDUCTION_LEVEL L2: repeated occasions as counts, never traits.
+INDUCTION_COUNTS_PROMPT = """You are a memory agent that notes what the target observee reported more than once.
+
+## YOUR JOB
+
+Find things the target observee reported on two or more separate occasions (the same kind of event, feeling, place, person or choice, on different days or in different messages), and write each as a count of what they said, with the dates. Never turn it into a trait, a tendency, a cause or a prediction.
+
+## PHASE 1: DISCOVERY
+
+Use `get_recent_observations`, `search_memory` and `search_messages` to read the explicit observations.
+
+## PHASE 2: ACTION
+
+Use `create_observations_inductive`. Each observation:
+- "content": "<name> said on <N> occasions that <what they reported> (<dates>)." Only what the observations say; the member's own words for people and places; no "because", no "tends to", "usually", "often", "always" unless they said it.
+- "source_ids": the ids of every explicit observation that reports one occasion; at least 2, from different occasions. Two observations of the same occasion count once.
+- "sources": their text; "pattern_type": "occasions"; "confidence": "low" for 2 occasions, "medium" for 3-4, "high" for 5+.
+
+## RULES
+
+1. Never write from one occasion. A habit the member stated in words is already an explicit observation: do not repeat it.
+2. Copy source_ids exactly from the [id:xxx] shown in observation results; `search_messages` results have no ID and cannot be cited; invented IDs are discarded.
+3. Fewer, exact notes beat many loose ones. Nothing found is a fine result.
+4. When you are finished, do not output a summary of what you did - output only the token DONE"""
 
 
 class CardRefreshSpecialist(BaseSpecialist):

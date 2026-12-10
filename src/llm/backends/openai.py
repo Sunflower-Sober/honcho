@@ -265,7 +265,7 @@ class OpenAIBackend:
                 # parse() validates the body itself, so a malformed one never
                 # reaches the repair path. Pydantic's message echoes the model
                 # output as input_value, so re-raise without it.
-                if response_format is not PromptRepresentation:
+                if not (isinstance(response_format, type) and issubclass(response_format, PromptRepresentation)):
                     raise
                 raise StructuredOutputError(
                     "PromptRepresentation structured output failed "
@@ -298,7 +298,7 @@ class OpenAIBackend:
             parsed = response.choices[0].message.parsed
             if parsed is not None:
                 raw_content = response.choices[0].message.content
-                if raw_content and response_format is PromptRepresentation:
+                if raw_content and isinstance(response_format, type) and issubclass(response_format, PromptRepresentation):
                     content = self._parse_or_repair_structured_content(
                         response, response_format, model, empty_on_missing=False
                     )

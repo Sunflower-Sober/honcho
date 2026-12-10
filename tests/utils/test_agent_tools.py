@@ -976,10 +976,14 @@ class TestDeleteObservations:
         db_session: AsyncSession,
         tool_test_data: Any,
         make_tool_context: Callable[..., ToolContext],
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """Successfully soft-deletes observation by ID."""
+        """Successfully soft-deletes observation by ID (every level allowed: DELETE_LEVELS empty)."""
+        from src.config import settings
+
         _, _, _, _, _, documents = tool_test_data
         ctx = make_tool_context(include_observation_ids=True)
+        monkeypatch.setattr(settings.DREAM, "DELETE_LEVELS", [])
 
         doc_id = documents[0].id
         result = await _handle_delete_observations(ctx, {"observation_ids": [doc_id]})
@@ -1040,12 +1044,14 @@ class TestDeleteObservations:
         doc = (await db_session.execute(stmt)).scalar_one()
         assert doc.deleted_at is None
 
+    @pytest.mark.parametrize("every_level", [False, True])
     async def test_delete_batch_emits_levels_for_successful_only(
         self,
         db_session: AsyncSession,
         tool_test_data: Any,
         make_tool_context: Callable[..., ToolContext],
         monkeypatch: pytest.MonkeyPatch,
+        every_level: bool,
     ):
         """Batch delete with mixed levels emits levels only for rows actually deleted."""
         workspace, peer1, peer2, session, _messages, documents = tool_test_data
@@ -1104,17 +1110,30 @@ class TestDeleteObservations:
             "nonexistent_id_12345",
         ]
 
+        from src.config import settings
+
+        if every_level:
+            monkeypatch.setattr(settings.DREAM, "DELETE_LEVELS", [])
         result = await _handle_delete_observations(
             ctx, {"observation_ids": ids_to_delete}
         )
 
-        assert "Deleted 3 observations" in result
+        expected = ["explicit", "deductive", "inductive"] if every_level else ["deductive", "inductive"]
+        assert f"Deleted {len(expected)} observations" in str(result)
         assert len(captured) == 1
         event = captured[0]
         assert isinstance(event, AgentToolConclusionsDeletedEvent)
-        assert event.conclusion_count == 3
+        assert event.conclusion_count == len(expected)
         # RETURNING order is not guaranteed; compare as multiset.
-        assert sorted(event.levels) == sorted(["explicit", "deductive", "inductive"])
+        assert sorted(event.levels) == sorted(expected)
+        db_session.expire_all()
+        explicit_row = (
+            await db_session.execute(select(models.Document).where(models.Document.id == explicit_doc_id))
+        ).scalar_one()
+        # Default: a dream never deletes what the member stated; it is told why.
+        assert (explicit_row.deleted_at is not None) == every_level
+        if not every_level:
+            assert "Not deleted: 2" in str(result)
 
 
 @pytest.mark.asyncio
@@ -1679,6 +1698,12 @@ class TestGetReasoningChain:
 # =============================================================================
 
 
+@pytest.fixture(autouse=True)
+def _card_level_l3(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests write cards with no citations: they test the L3 path (the default is L1)."""
+    monkeypatch.setattr(settings.DREAM, "CARD_LEVEL", "L3")
+
+
 @pytest.mark.asyncio
 class TestEditPeerCard:
     """Tests for _handle_edit_peer_card."""
@@ -1910,6 +1935,54 @@ class TestEditPeerCard:
 @pytest.mark.asyncio
 class TestUpdatePeerCard:
     """Tests for _handle_update_peer_card."""
+
+    async def test_card_level_keeps_only_lines_citing_stated_facts(
+        self,
+        db_session: AsyncSession,
+        tool_test_data: Any,
+        make_tool_context: Callable[..., ToolContext],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """DREAM_CARD_LEVEL L1: a line is saved only when it cites a live explicit fact of the peer;
+        the ids are stripped; the check can repair a line."""
+        from src.deriver import verify as v
+
+        workspace, peer1, peer2, session, _, documents = tool_test_data
+        deductive = models.Document(
+            workspace_name=workspace.name, observer=peer1.name, observed=peer2.name,
+            content="Is probably a morning person", embedding=[0.4] * 1536,
+            session_name=session.name, level="deductive", metadata={},
+        )
+        db_session.add(deductive)
+        await db_session.commit()
+        await db_session.refresh(deductive)
+        monkeypatch.setattr(settings.DREAM, "CARD_LEVEL", "L1")
+        calls: list[str] = []
+
+        async def fake_verify(peer, notes, sources, **kw):  # noqa: ANN001, ANN202
+            calls.append(kw["mode"])
+            assert all(n.premises for n in notes)  # the cited facts are the premises
+            out = [v.Outcome("keep", n.text) for n in notes]
+            out[0] = v.Outcome("repair", "ATTRIBUTE: Likes coffee", "added_detail")
+            return v.VerifyResult(out, called=True)
+
+        monkeypatch.setattr(v, "verify_notes", fake_verify)
+        ctx = make_tool_context(include_observation_ids=True)
+        result = await _handle_update_peer_card(
+            ctx,
+            {"content": [
+                f"ATTRIBUTE: Likes strong coffee every morning [id:{documents[0].id}]",
+                f"ATTRIBUTE: Morning person [id:{deductive.id}]",
+                "IDENTITY: Name: John",
+            ]},
+        )
+        assert calls == ["dream"]
+        assert "cite no stated fact" in str(result)
+        await db_session.refresh(peer1)
+        card = await crud.get_peer_card(
+            db_session, workspace_name=workspace.name, observer=peer1.name, observed=peer2.name
+        )
+        assert card == ["ATTRIBUTE: Likes coffee"]
 
     async def test_creates_peer_card(
         self,

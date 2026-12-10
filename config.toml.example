@@ -242,6 +242,7 @@ model = "gpt-5.4-mini"
 # Dream settings
 [dream]
 ENABLED = true
+DELETE_LEVELS = ["deductive", "inductive", "contradiction"]
 DOCUMENT_THRESHOLD = 50
 IDLE_TIMEOUT_MINUTES = 60
 MIN_HOURS_BETWEEN_DREAMS = 8

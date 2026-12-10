@@ -432,6 +432,7 @@ class QueueManager:
         a worker that found the lease taken, or a holder that failed, crashed or ran out of
         runs, leaves them there. At most one sweep runs per process; it never blocks polling."""
         from src.crud.temporal_facts import SWEEP_INTERVAL_SECONDS, sweep_pending
+        from src.deriver.verify import sweep_verify
 
         task = getattr(self, "_temporal_sweep_task", None)
         if task is not None and not task.done():
@@ -446,6 +447,11 @@ class QueueManager:
                 await sweep_pending()
             except Exception:  # noqa: BLE001
                 logger.exception("temporal sweep failed")
+            # Facts waiting for the grouped check, or after a failed call.
+            try:
+                await sweep_verify()
+            except Exception:  # noqa: BLE001
+                logger.exception("fact verify sweep failed")
 
         self._temporal_sweep_task = asyncio.create_task(run())
 

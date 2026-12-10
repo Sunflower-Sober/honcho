@@ -32,6 +32,9 @@ class CallPurpose(str, Enum):
 
     DERIVER_REPRESENTATION = "deriver.representation"
     DERIVER_SUPERSEDE = "deriver.supersede"  # sam-temporal fork
+    DERIVER_VERIFY = "deriver.verify"
+    DREAM_VERIFY = "dream.verify"
+    DREAM_CARD_WORDS = "dream.card_words"
     DIALECTIC_ANSWER = "dialectic.answer"
     DREAM_DEDUCTION = "dream.deduction"
     DREAM_INDUCTION = "dream.induction"

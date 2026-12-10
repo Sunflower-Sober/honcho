@@ -43,6 +43,13 @@ def schema_instruction(response_format: type[BaseModel], *, tools_present: bool)
     return f"\n\nRespond with valid JSON matching this schema:\n{schema_json}"
 
 
+def _is_rep(response_model: type[BaseModel]) -> bool:
+    """The deriver's output model, or its sam-agreements subclass."""
+    return isinstance(response_model, type) and issubclass(
+        response_model, PromptRepresentation
+    )
+
+
 def repair_response_model_json(
     raw_content: str,
     response_model: type[BaseModel],
@@ -54,7 +61,7 @@ def repair_response_model_json(
     try:
         final = validate_and_repair_json(raw_content)
         repaired_data = cast(object, json.loads(final))
-        if response_model is PromptRepresentation:
+        if _is_rep(response_model):
             unwrapped = _unwrap_tool_call_envelope(repaired_data)
             if unwrapped is not None:
                 logger.info(
@@ -70,12 +77,12 @@ def repair_response_model_json(
             else None
         )
         raw_is_empty_mapping = False
-        if response_model is PromptRepresentation and repaired_mapping == {}:
+        if _is_rep(response_model) and repaired_mapping == {}:
             raw_is_empty_mapping = _starts_with_empty_json_object(raw_content)
             if not raw_is_empty_mapping:
                 failure_class = "JSONDecodeError"
 
-        if response_model is PromptRepresentation and (
+        if _is_rep(response_model) and (
             repaired_mapping is None
             or (
                 not raw_is_empty_mapping
@@ -98,7 +105,7 @@ def repair_response_model_json(
     try:
         return response_model.model_validate_json(final)
     except ValidationError:
-        if response_model is not PromptRepresentation:
+        if not _is_rep(response_model):
             raise
 
     payload = raw_content.encode("utf-8")
@@ -121,7 +128,7 @@ def validate_structured_output(
             raise StructuredOutputError("Structured output has no schema fields")
         return content
     if isinstance(content, str):
-        if response_model is PromptRepresentation:
+        if _is_rep(response_model):
             parsed = cast(object, json.loads(content))
             if not _is_schema_relevant(parsed, response_model):
                 raise StructuredOutputError("Structured output has no schema fields")
@@ -136,7 +143,7 @@ def validate_structured_output(
 
 
 def _is_schema_relevant(content: object, response_model: type[BaseModel]) -> bool:
-    if response_model is not PromptRepresentation:
+    if not _is_rep(response_model):
         return True
     if isinstance(content, BaseModel):
         return True
@@ -206,6 +213,6 @@ def _starts_with_empty_json_object(raw_content: str) -> bool:
 
 
 def empty_structured_output(response_model: type[BaseModel]) -> BaseModel:
-    if response_model is PromptRepresentation:
-        return PromptRepresentation(explicit=[])
+    if _is_rep(response_model):
+        return response_model.model_validate({"explicit": []})
     return response_model.model_validate({})

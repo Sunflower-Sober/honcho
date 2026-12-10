@@ -1250,6 +1250,7 @@ async def delete_documents(
     observed: str,
     session_name: str | None = None,
     history: DreamHistoryTarget | None = None,
+    levels: Sequence[str] | None = None,
 ) -> list[tuple[str, str]]:
     """
     Soft-delete multiple documents in a single UPDATE ... RETURNING statement.
@@ -1260,9 +1261,10 @@ async def delete_documents(
     the returned ids against the input to detect misses.
 
     With ``history``, the deleted rows' content is recorded to that dream run
-    in the same transaction.
+    in the same transaction. With ``levels``, only rows of those levels are deleted; the
+    others are skipped like a row that does not match.
     """
-    if not document_ids:
+    if not document_ids or (levels is not None and not levels):
         return []
 
     conditions = [
@@ -1274,6 +1276,8 @@ async def delete_documents(
     ]
     if session_name is not None:
         conditions.append(models.Document.session_name == session_name)
+    if levels is not None:
+        conditions.append(models.Document.level.in_(list(levels)))
 
     stmt = (
         update(models.Document)

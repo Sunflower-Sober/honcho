@@ -20,6 +20,14 @@ from src.utils.representation import (
 from src.utils.work_unit import construct_work_unit_key, parse_work_unit_key
 
 
+@pytest.fixture(autouse=True)
+def _no_fact_verify(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    """These tests build facts without citations to test the save path; the verify pass (on by
+    default) would drop them. Its own tests are in tests/deriver/test_fact_verify_pending.py and
+    tests_sam/test_fact_fidelity.py."""
+    monkeypatch.setattr(settings.DERIVER, "VERIFY_ENABLED", False)
+
+
 @pytest.mark.asyncio
 class TestDeriverProcessing:
     """Test suite for deriver processing using the conftest fixtures"""

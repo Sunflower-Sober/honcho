@@ -70,7 +70,7 @@ class FakeStore:
             # The rows and, in the same statement, the facts that cite each (none here).
             return _Rows([(m.id, m.content, m.at, None) for m in self.messages if f"'{m.id}'" in sql])
         if "documents.content" in head:
-            return _Rows([(f.id, f.content, f.said, f.valid_to, f.superseded_by, None)
+            return _Rows([(f.id, f.content, f.said, f.valid_to, f.superseded_by, None, None, "explicit")
                           for f in self.facts if f"'{f.id}'" in sql])
         if "documents.times_derived DESC" in sql:
             assert "documents.recorded_at <=" in sql and "documents.deleted_at IS NULL" in sql

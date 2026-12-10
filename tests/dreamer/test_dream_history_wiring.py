@@ -29,6 +29,7 @@ def _no_metrics(  # pyright: ignore[reportUnusedFunction]
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(settings.METRICS, "ENABLED", False)
+    monkeypatch.setattr(settings.DREAM, "CARD_LEVEL", "L3")  # the cards here cite no facts
 
 
 async def test_dream_tool_writes_record_to_the_run(
@@ -54,6 +55,20 @@ async def test_dream_tool_writes_record_to_the_run(
         )
         for doc_id, content in zip(
             explicit_ids, ["Ann drinks coffee", "Ann works nights"], strict=True
+        )
+    )
+    # A dream deletes only dream-level conclusions (DREAM_DELETE_LEVELS), so the row it
+    # removes here is an earlier deductive one.
+    old_deduction_id = str(generate_nanoid())
+    db_session.add(
+        models.Document(
+            id=old_deduction_id,
+            workspace_name=workspace_name,
+            observer=peer_name,
+            observed=peer_name,
+            content="Ann is a morning person",
+            level="deductive",
+            embedding=[0.1] * 1536,
         )
     )
     await db_session.commit()
@@ -92,7 +107,9 @@ async def test_dream_tool_writes_record_to_the_run(
             ]
         },
     )
-    await _handle_delete_observations(ctx, {"observation_ids": [explicit_ids[0]]})
+    await _handle_delete_observations(
+        ctx, {"observation_ids": [explicit_ids[0], old_deduction_id]}
+    )
     await _handle_update_peer_card(ctx, {"content": ["IDENTITY: Name: Ann"]})
 
     db_session.expire_all()
@@ -102,7 +119,7 @@ async def test_dream_tool_writes_record_to_the_run(
     assert [source.id for source in created.sources] == explicit_ids
     assert created.specialist == "deduction"
     [removed] = detail.removed
-    assert (removed.id, removed.content) == (explicit_ids[0], "Ann drinks coffee")
+    assert (removed.id, removed.content) == (old_deduction_id, "Ann is a morning person")
     assert detail.peer_card is not None
     assert detail.peer_card.after == ["IDENTITY: Name: Ann"]
     assert (detail.created_count, detail.removed_count) == (1, 1)

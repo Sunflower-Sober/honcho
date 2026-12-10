@@ -148,6 +148,7 @@ class Old:
     content: str
     said_at: dt.datetime
     valid_from: dt.datetime
+    agreement: bool = False  # sam-agreements
 
 
 @dataclass
@@ -163,6 +164,8 @@ class Pending:
     closed_already: bool = False  # a newer fact closed it while it waited: done, not judged
     source: str | None = None  # the peer's own words it was taken from (judged rows only)
     said_unknown: bool = False  # no cited message, no metadata time: said_at is the ingest time, a sort key only
+    agreement: bool = False  # sam-agreements: an agreement between the coach and the peer
+    subject: str | None = None  # Its subject key, when it has one
 
 
 @dataclass
@@ -185,6 +188,7 @@ class TemporalResult:
     self_pairs: int = 0  # pairs the judge proposed of a fact with itself, dropped
     corrected_refused: int = 0  # "corrected" labels the dated-correction guard did not follow
     cycles_skipped: int = 0  # closes skipped because they would close a cycle in this run
+    subject_candidates: int = 0  # Candidates only the subject key found
 
 
 def _closes_new(new: Pending, old: Old) -> bool:
@@ -324,11 +328,14 @@ SOURCE_WINDOW_CHARS = 400
 SOURCE_MESSAGES = 2  # the latest cited messages of the peer per NEW fact
 
 
-def supersede_prompt(peer: str, new: list[Pending], old: list[Old], keep_events: bool = False) -> str:
+def supersede_prompt(peer: str, new: list[Pending], old: list[Old], keep_events: bool = False,
+                     state_rules: bool = False) -> str:
     def new_line(i: int, p: Pending) -> str:
-        line = f"N{i + 1} [said {p.said_at.date().isoformat()}] {p.new_content or p.content}"
+        tag = "[agreement] " if p.agreement else ""
+        line = f"N{i + 1} [said {p.said_at.date().isoformat()}] {tag}{p.new_content or p.content}"
         if p.source:
-            line += f"\n{pad}    {peer} said (quoted data): {json.dumps(p.source, ensure_ascii=False)}"
+            who = f"{peer} and the coach said" if p.agreement else f"{peer} said"
+            line += f"\n{pad}    {who} (quoted data): {json.dumps(p.source, ensure_ascii=False)}"
         return line
 
     # Every line carries the template's indent, so cleandoc strips it from all of them alike.
@@ -340,7 +347,33 @@ def supersede_prompt(peer: str, new: list[Pending], old: list[Old], keep_events:
         if keep_events else ""
     )
     new_lines = f"\n{pad}".join(new_line(i, p) for i, p in enumerate(new))
-    old_lines = f"\n{pad}".join(f"O{i + 1} [said {o.said_at.date().isoformat()}] {o.content}" for i, o in enumerate(old))
+    old_lines = f"\n{pad}".join(
+        f"O{i + 1} [said {o.said_at.date().isoformat()}] {'[agreement] ' if o.agreement else ''}{o.content}"
+        for i, o in enumerate(old))
+    # TEMPORAL_SUPERSEDE_STATE_RULES: states that change in other words.
+    states = (
+        "\n\n        States change too, often in other words than the OLD fact used. Also close an OLD fact\n"
+        "        about {peer} when the NEW fact reports a later state of the same thing that leaves the OLD\n"
+        "        state no longer current: an amount that went up or down (a debt, a weight, a dose, hours\n"
+        "        worked); a plan or intention that {peer} has since carried out, dropped or replaced (close\n"
+        "        the plan; what happened is the NEW fact); something they could not do and now can, or the\n"
+        "        reverse; an application, case or process that moved to another stage (applying, turned\n"
+        "        down, approved, reapplying); a service, job or arrangement that stopped, resumed or ended;\n"
+        "        a wish or feeling about the same thing that turned around (not ready to date, then wanting a\n"
+        "        partner). A NEW fact that only adds an event on another day, or a detail, still closes\n"
+        "        nothing.".replace("{peer}", peer)
+        if state_rules else ""
+    )
+    agreements = (
+        "\n\n        Facts marked [agreement] are agreements between {peer} and the coach: how {peer} asked to\n"
+        "        be spoken to, something the coach promised to do, or a technique or plan they made\n"
+        "        together. A NEW agreement closes an OLD agreement when it changes or ends the same\n"
+        "        arrangement (a new day for the same check-in, a request to stop the reminders, a new name\n"
+        "        to use instead of the old one, a changed step of the same plan); use changed. Separate\n"
+        "        arrangements all hold at once (a check-in and a name to use, two different techniques).\n"
+        "        An agreement only ever closes an agreement.".replace("{peer}", peer)
+        if any(p.agreement for p in new) else ""
+    )
     return cleandoc(
         f"""
         You keep a timeline of facts about {peer}. NEW facts were just learned; OLD facts are
@@ -374,7 +407,7 @@ def supersede_prompt(peer: str, new: list[Pending], old: list[Old], keep_events:
           the offer is still a cousin);
         - progress that keeps the OLD fact true (a longer streak from the same start date);
         - nothing says the old value stopped or was wrong, and both could plainly hold;
-        - you are unsure. Only close what the NEW fact clearly replaces.{events}
+        - you are unsure. Only close what the NEW fact clearly replaces.{events}{states}{agreements}
 
         Close an OLD fact only when it and the NEW fact are about the same subject, state the same
         one-value slot of it, and the NEW fact gives a different value, so the OLD value no longer
@@ -441,7 +474,10 @@ async def _load_sources(db: AsyncSession, tenant: str, workspace_name: str, obse
         select(C.conclusion_id, M.content)
         .join(M, (M.tenant_id == C.tenant_id) & (M.public_id == C.message_id))
         .where(C.tenant_id == tenant, C.conclusion_id.in_([p.id for p in rows]),
-               M.workspace_name == workspace_name, M.peer_name == observed, live_message_row())
+               M.workspace_name == workspace_name,
+               # sam-agreements: an agreement rests on both sides' words
+               or_(M.peer_name == observed, C.conclusion_id.in_([p.id for p in rows if p.agreement])),
+               live_message_row())
         .order_by(C.conclusion_id, M.created_at.desc(), M.id.desc())
     )).all():
         got = found.setdefault(cid, [])
@@ -462,8 +498,43 @@ def _said_at(cited: dt.datetime | None, metadata: dict | None) -> dt.datetime | 
     return said_time.said_at(cited=cited, metadata=metadata)
 
 
+def same_subject_first(subject_hits: list[tuple[float, str]], ids: list[str], n: int) -> tuple[list[str], int]:
+    """A row's candidates with up to ``n`` same-subject rows first (nearest first; ``subject_hits``
+    are (distance, id), already allowed for the row), then ``ids`` (the usual candidates) without
+    repeats. Also returns how many same-subject rows ``ids`` lacked."""
+    first = [cid for _, cid in sorted(subject_hits)[:n]]
+    return list(dict.fromkeys([*first, *ids])), sum(1 for c in first if c not in ids)
+
+
 def _utc(t: dt.datetime) -> dt.datetime:
     return t if t.tzinfo else t.replace(tzinfo=dt.UTC)
+
+
+async def _same_kind(
+    db: AsyncSession, tenant: str, workspace_name: str, pending: list[Pending],
+    per_new: list[list[str]], old_by_id: dict[str, Old],
+) -> list[list[str]]:
+    """sam-agreements: an agreement is judged only against agreements, and a fact about the
+    peer only against facts about the peer. Sets each candidate's ``agreement`` flag and leaves
+    out of ``old_by_id`` the candidates no row keeps."""
+    D = models.Document
+    by_id = {p.id: p for p in pending}
+    other = sorted(c for c in old_by_id if c not in by_id)
+    kinds: dict[str, bool] = {c: by_id[c].agreement for c in old_by_id if c in by_id}
+    if other:
+        for rid, kind in (await db.execute(
+            select(D.id, D.internal_metadata["fact_kind"].astext)
+            .where(D.tenant_id == tenant, D.workspace_name == workspace_name, D.id.in_(other))
+        )).all():
+            kinds[rid] = kind == "agreement"
+    kept = [[c for c in ids if kinds.get(c, False) == p.agreement] for p, ids in zip(pending, per_new, strict=False)]
+    used = {c for ids in kept for c in ids}
+    for c in list(old_by_id):
+        if c not in used:
+            del old_by_id[c]
+        else:
+            old_by_id[c].agreement = kinds.get(c, False)
+    return kept
 
 
 async def _candidates(
@@ -603,6 +674,33 @@ async def _candidates(
                     ids.append(cid)
                 old_by_id.setdefault(cid, old_of(cid, content, rec, vf))
         per_new[i] = ids
+
+    # Current rows with the row's subject key come first, nearest first and with no distance limit
+    # ("works at the bakery" and "got fired" are far apart as sentences).
+    n_subject = settings.TEMPORAL.SUPERSEDE_SUBJECT_CANDIDATES
+    subjects = sorted({p.subject for p in with_emb if p.subject})
+    if n_subject and subjects:
+        key = d.internal_metadata["subject"].astext
+        by_subject: dict[str, list[tuple[str, np.ndarray]]] = {}
+        for rid, subj, raw, content, rec, vf in (await db.execute(
+            select(d.id, key, func.vector_send(d.embedding), d.content, d.recorded_at, d.valid_from)
+            .where(*pool(), key.in_(subjects))
+        )).all():
+            v = np.frombuffer(raw, dtype=">f4", offset=4).astype(np.float32)
+            by_subject.setdefault(subj, []).append((rid, v / np.linalg.norm(v)))
+            meta.setdefault(rid, (content, rec, vf))
+        for i, p in enumerate(pending):
+            if p.embedding is None or not p.subject or p.subject not in by_subject:
+                continue
+            qv = np.asarray(p.embedding, dtype=np.float32)
+            qv /= np.linalg.norm(qv)
+            hits = [(1.0 - float(qv @ v), rid) for rid, v in by_subject[p.subject]
+                    if rid != p.id and allowed(p.id, rid)]
+            per_new[i], _ = same_subject_first(hits, per_new[i], n_subject)
+            for cid in per_new[i]:
+                if cid not in old_by_id and cid in meta:
+                    content, rec, vf = meta[cid]
+                    old_by_id[cid] = old_of(cid, content, rec, vf)
 
     # Copies: the deriver can store one value several times in other words (a later batch
     # restates it). Closing one copy leaves the value current, so every near-copy of a chosen
@@ -875,7 +973,9 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
                 Pending(rid, content, said, valid_from,
                         list(embedding) if embedding is not None else None,
                         anchored if anchored != content else None, waiting=is_waiting,
-                        closed_already=valid_to is not None, said_unknown=known is None)
+                        closed_already=valid_to is not None, said_unknown=known is None,
+                        agreement=(metadata or {}).get("fact_kind") == "agreement",
+                        subject=(metadata or {}).get("subject") or None)
             )
             attempts[rid] = int((metadata or {}).get(ATTEMPTS_KEY) or 0)
             timeouts[rid] = int((metadata or {}).get(TIMEOUTS_KEY) or 0)
@@ -889,6 +989,8 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
         t_read = time.perf_counter()
         if settings.TEMPORAL.SUPERSEDE_ENABLED:
             per_new = await _candidates(db, tenant, workspace_name, observer, observed, pending, old_by_id)
+            if settings.DERIVER.AGREEMENTS_ENABLED or any(p.agreement for p in pending):
+                per_new = await _same_kind(db, tenant, workspace_name, pending, per_new, old_by_id)
             await _load_sources(db, tenant, workspace_name, observed, [
                 p for p, ids in zip(pending, per_new, strict=False) if ids and not p.waiting and not p.closed_already],
                 {p.id: [old_by_id[c].content for c in ids if c in old_by_id]
@@ -904,7 +1006,8 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
     reason = "other"
     if old_by_id and judged:
         old_list = sorted(old_by_id.values(), key=lambda o: o.said_at)
-        prompt = supersede_prompt(observed, judged, old_list, settings.TEMPORAL.KEEP_EVENTS)
+        prompt = supersede_prompt(observed, judged, old_list, settings.TEMPORAL.KEEP_EVENTS,
+                                  settings.TEMPORAL.SUPERSEDE_STATE_RULES)
         reasons: list[str] = []
         response = None
         for attempt in range(CALL_ATTEMPTS):
@@ -958,6 +1061,8 @@ async def apply_temporal(workspace_name: str, *, observer: str, observed: str, l
                     continue
                 for o in choice.old:
                     if 1 <= o <= len(old_list):
+                        if judged[choice.new - 1].agreement != old_list[o - 1].agreement:
+                            continue  # sam-agreements: an agreement only closes an agreement
                         closes.append((judged[choice.new - 1], old_list[o - 1], choice.reason == "corrected"))
 
     if settings.TEMPORAL.DEBUG_LOG and judged and old_by_id:

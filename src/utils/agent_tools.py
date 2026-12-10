@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -265,6 +266,7 @@ def _inductive_observation_item_schema() -> dict[str, Any]:
                     "personality",
                     "tendency",
                     "correlation",
+                    "occasions",
                 ],
                 "description": "Required pattern category",
             },
@@ -1012,6 +1014,90 @@ async def _filter_ungrounded_source_ids(
     return grounded, failed
 
 
+_VERIFIED_LEVELS: tuple[str, ...] = ("deductive", "inductive")
+
+
+async def _verify_dream_observations(
+    observations: list[schemas.ObservationInput],
+    *,
+    workspace_name: str,
+    observer: str,
+    observed: str,
+) -> tuple[
+    list[schemas.ObservationInput],
+    dict[int, dict[str, str | None]],
+    list[ObservationFailure],
+]:
+    """Keep, repair or drop each deductive and inductive observation (verify.py, dream mode).
+
+    Returns the observations to save, the verify metadata of each by its new index, and a
+    failure per dropped one, so the dreamer sees why it was not saved. A failed call saves
+    them marked pending for the deriver's later pass.
+    """
+    from src.deriver.verify import dream_inputs, verify_notes  # noqa: PLC0415
+
+    checked = [i for i, o in enumerate(observations) if o.level in _VERIFIED_LEVELS]
+    if not checked:
+        return observations, {}, []
+    async with tracked_db("create_observations.verify_inputs", read_only=True) as db:
+        notes, sources = await dream_inputs(
+            db,
+            workspace_name,
+            observer,
+            observed,
+            [observations[i].content for i in checked],
+            [observations[i].source_ids or [] for i in checked],
+        )
+    result = await verify_notes(
+        observed,
+        notes,
+        sources,
+        mode="dream",
+        workspace_name=workspace_name,
+        observer=observer,
+    )
+    outcome_of = dict(zip(checked, result.outcomes, strict=True))
+    kept: list[schemas.ObservationInput] = []
+    meta: dict[int, dict[str, str | None]] = {}
+    failed: list[ObservationFailure] = []
+    for i, obs in enumerate(observations):
+        out = outcome_of.get(i)
+        if out is None:
+            kept.append(obs)
+            continue
+        if out.action == "drop":
+            failed.append(
+                ObservationFailure(
+                    content_preview=obs.content[:50],
+                    error=(
+                        "Not saved: its premises and the member's messages do not "
+                        + f"support it ({out.kind})."
+                    ),
+                )
+            )
+            continue
+        if out.action == "repair":
+            meta[len(kept)] = {
+                "verify": "repaired",
+                "verify_kind": out.kind,
+                "verified_from": obs.content,
+            }
+            kept.append(obs.model_copy(update={"content": out.text}))
+            continue
+        meta[len(kept)] = {"verify": "pending" if result.failed else "kept"}
+        kept.append(obs)
+    logger.info(
+        "dream verify %s/%s: %d checked, %d repaired, %d dropped%s",
+        observer,
+        observed,
+        len(checked),
+        result.count("repair"),
+        result.count("drop"),
+        " (call failed: pending)" if result.failed else "",
+    )
+    return kept, meta, failed
+
+
 async def create_observations(
     observations: list[schemas.ObservationInput],
     observer: str,
@@ -1074,6 +1160,26 @@ async def create_observations(
         return ObservationsCreatedResult(
             created_count=0, created_levels=[], failed=failed
         )
+
+    # Check each dream conclusion against its premises and the member messages they cite; repair or
+    # drop it (src/deriver/verify.py).
+    verify_meta: dict[int, dict[str, str | None]] = {}
+    if settings.DREAM.VERIFY_ENABLED:
+        (
+            normalized_observations,
+            verify_meta,
+            verify_failed,
+        ) = await _verify_dream_observations(
+            normalized_observations,
+            workspace_name=workspace_name,
+            observer=observer,
+            observed=observed,
+        )
+        failed.extend(verify_failed)
+        if not normalized_observations:
+            return ObservationsCreatedResult(
+                created_count=0, created_levels=[], failed=failed
+            )
 
     # Ensure collection exists (short DB scope)
     async with tracked_db("create_observations.collection") as db:
@@ -1151,6 +1257,9 @@ async def create_observations(
             confidence=(obs.confidence or "medium")
             if obs.level == "inductive"
             else None,
+            verify=verify_meta.get(i, {}).get("verify"),
+            verify_kind=verify_meta.get(i, {}).get("verify_kind"),
+            verified_from=verify_meta.get(i, {}).get("verified_from"),
         )
 
         doc = schemas.DocumentCreate(
@@ -1506,6 +1615,10 @@ async def _handle_create_observations_impl(
             obs["level"] = forced_level
         else:
             obs.setdefault("level", default_level)
+        # DREAM_INDUCTION_LEVEL L2: a dream's inductive row is a count of occasions, marked so
+        # recall can tell it from older trait-style rows.
+        if obs.get("level") == "inductive" and settings.DREAM.INDUCTION_LEVEL == "L2":
+            obs["pattern_type"] = "occasions"
         # Models sometimes copy the display-format "id:" prefix into source_ids;
         # normalize so provenance links reference real document IDs.
         source_ids = obs.get("source_ids")
@@ -1657,6 +1770,197 @@ async def _handle_create_observations_inductive(
     )
 
 
+async def _card_own_words(
+    ctx: "ToolContext", lines: list[str]
+) -> tuple[list[str], str]:
+    """DREAM_CARD_OWN_WORDS: put the member's own word for a person, relation or label back into new
+    card lines, checked by the verify model against the messages that the closest explicit facts
+    cite. Returns the lines (same order) and a note for the tool result; a failed check returns them
+    unchanged."""
+    if not settings.DREAM.CARD_OWN_WORDS or not lines:
+        return lines, ""
+    from src.deriver.verify import Note, message_sources, verify_notes  # noqa: PLC0415
+
+    cited: list[list[str]] = []
+    try:
+        for line in lines:
+            body = line.split(":", 1)[1].strip() if ":" in line else line
+            docs = await crud.query_documents(
+                None,
+                ctx.workspace_name,
+                body,
+                observer=ctx.observer,
+                observed=ctx.observed,
+                filters={"level": "explicit"},
+                top_k=4,
+            )
+            cited.append([m for d in docs for m in (d.source_message_ids or [])])
+        async with tracked_db("tool.card_own_words", read_only=True) as db:
+            sources, key_of = await message_sources(
+                db, ctx.workspace_name, ctx.observed, [m for c in cited for m in c]
+            )
+    except Exception:  # noqa: BLE001 - the card write goes ahead unchecked
+        logger.warning(
+            "card own-words evidence failed; card lines unchecked", exc_info=True
+        )
+        return lines, ""
+    if not sources:
+        return lines, ""
+    notes = [
+        Note(line, list(dict.fromkeys(key_of[m] for m in c if m in key_of)))
+        for line, c in zip(lines, cited, strict=True)
+    ]
+    result = await verify_notes(
+        ctx.observed,
+        notes,
+        sources,
+        mode="card",
+        workspace_name=ctx.workspace_name,
+        observer=ctx.observer,
+    )
+    out: list[str] = []
+    changed: list[str] = []
+    for line, o in zip(lines, result.outcomes, strict=True):
+        new = (
+            o.text
+            if o.action == "repair" and _validate_peer_card_entry(o.text)
+            else line
+        )
+        if new != line:
+            changed.append(f"{line!r} -> {new!r}")
+        out.append(new)
+    if not changed:
+        return out, ""
+    logger.info("card own-words: %d of %d lines changed", len(changed), len(lines))
+    return out, (
+        " Changed to the member's own words: "
+        + "; ".join(changed[:_REJECTED_SAMPLE_CAP])
+        + "."
+    )
+
+
+_CARD_CITE = re.compile(r"\s*\[id:\s*([A-Za-z0-9_-]+)\]")
+
+
+@dataclass
+class _CitedFact:
+    content: str
+    source_message_ids: list[str]
+
+
+def _card_cite_levels() -> tuple[str, ...] | None:
+    """DREAM_CARD_LEVEL: the fact levels a card line may rest on, or None at L3 (no citations asked,
+    as before)."""
+    level = settings.DREAM.CARD_LEVEL
+    if level == "L3":
+        return None
+    return ("explicit",) if level in ("L0", "L1") else ("explicit", "inductive")
+
+
+def _split_card_cites(items: list[str]) -> tuple[list[str], dict[str, list[str]]]:
+    """Each raw card entry without its `[id:...]` citations, and the cited ids by entry key."""
+    lines: list[str] = []
+    cites: dict[str, list[str]] = {}
+    for item in items:
+        ids = _CARD_CITE.findall(item)
+        line = _CARD_CITE.sub("", item).strip()
+        lines.append(line)
+        if line:
+            cites.setdefault(_peer_card_entry_key(line), []).extend(ids)
+    return lines, cites
+
+
+async def _check_cited_card(
+    ctx: "ToolContext", lines: list[str], cites: dict[str, list[str]]
+) -> tuple[list[str], str]:
+    """Keep only new card lines that cite a live fact of an allowed level for this peer, then one
+    check call (verify's dream mode: the cited facts as premises, the member messages they cite as
+    sources) keeps, repairs to the member's words, or drops each line. Returns the lines to save and
+    a note for the tool result. A failed check keeps the cited lines unchanged (they still rest on
+    stated facts)."""
+    levels = _card_cite_levels()
+    if levels is None or not lines:
+        return lines, ""
+    from src.deriver.verify import Note, message_sources, verify_notes  # noqa: PLC0415
+
+    all_ids = sorted({i for line in lines for i in cites.get(_peer_card_entry_key(line), [])})
+    docs: dict[str, _CitedFact] = {}
+    if all_ids:
+        D, C = models.Document, models.ConclusionSourceMessage
+        async with tracked_db("tool.card_cites", read_only=True) as db:
+            rows = await db.execute(
+                select(D.id, D.content).where(
+                    D.tenant_id == models.scoped_tenant_id(),
+                    D.workspace_name == ctx.workspace_name,
+                    D.observer == ctx.observer,
+                    D.observed == ctx.observed,
+                    D.id.in_(all_ids),
+                    D.deleted_at.is_(None),
+                    D.level.in_(list(levels)),
+                )
+            )
+            docs = {rid: _CitedFact(content, []) for rid, content in rows.all()}
+            if docs:
+                links = await db.execute(
+                    select(C.conclusion_id, C.message_id)
+                    .where(C.tenant_id == models.scoped_tenant_id(), C.conclusion_id.in_(list(docs)))
+                    .order_by(C.conclusion_id, C.position)
+                )
+                for cid, mid in links.all():
+                    docs[cid].source_message_ids.append(mid)
+    cited: list[tuple[str, list[_CitedFact]]] = []
+    uncited: list[str] = []
+    for line in lines:
+        got = [docs[i] for i in cites.get(_peer_card_entry_key(line), []) if i in docs]
+        if got:
+            cited.append((line, got))
+        else:
+            uncited.append(line)
+    note = ""
+    if uncited:
+        note = (
+            f" Not saved: {len(uncited)} entries cite no stated fact ("
+            + "; ".join(repr(u[:_REJECTED_SAMPLE_LINE_LIMIT]) for u in uncited[:_REJECTED_SAMPLE_CAP])
+            + "). End each entry with the [id:...] of the "
+            + " or ".join(levels)
+            + " observations it rests on."
+        )
+    if not cited:
+        return [], note
+    try:
+        async with tracked_db("tool.card_cites.sources", read_only=True) as db:
+            sources, key_of = await message_sources(
+                db, ctx.workspace_name, ctx.observed,
+                [m for _, ds in cited for d in ds for m in (d.source_message_ids or [])],
+            )
+        notes = [
+            Note(line, list(dict.fromkeys(key_of[m] for d in ds for m in (d.source_message_ids or []) if m in key_of)),
+                 [d.content for d in ds])
+            for line, ds in cited
+        ]
+        result = await verify_notes(
+            ctx.observed, notes, sources, mode="dream",
+            workspace_name=ctx.workspace_name, observer=ctx.observer,
+        )
+    except Exception:  # noqa: BLE001 - the cited lines are saved unchecked
+        logger.warning("card cite check failed; cited lines saved unchecked", exc_info=True)
+        return [line for line, _ in cited], note
+    out: list[str] = []
+    changed: list[str] = []
+    for (line, _), o in zip(cited, result.outcomes, strict=True):
+        if o.action == "drop":
+            changed.append(f"dropped {line!r} ({o.kind})")
+            continue
+        new = o.text if o.action == "repair" and _validate_peer_card_entry(o.text) else line
+        if new != line:
+            changed.append(f"{line!r} -> {new!r} ({o.kind})")
+        out.append(new)
+    if changed:
+        logger.info("card cite check: %d of %d lines changed or dropped", len(changed), len(cited))
+        note += " Checked against the cited facts: " + "; ".join(changed[:_REJECTED_SAMPLE_CAP]) + "."
+    return out, note
+
+
 async def _handle_update_peer_card(
     ctx: ToolContext, tool_input: dict[str, Any]
 ) -> "str | ToolResult":
@@ -1683,9 +1987,11 @@ async def _handle_update_peer_card(
             + f"Call `update_peer_card` again with `content` as a list of strings, {_PEER_CARD_LINE_FORMAT}.",
         )
 
+    # At DREAM_CARD_LEVEL L0-L2 each entry cites the facts it rests on.
+    raw_items, card_cites = _split_card_cites(_as_str_list(raw_peer_card_content))
     # Normalize, validate structure, and deduplicate to keep peer cards bounded
     # and on-spec.
-    normalized = _normalize_peer_card_entries(_as_str_list(raw_peer_card_content))
+    normalized = _normalize_peer_card_entries(raw_items)
     normalized_peer_card = normalized.entries
     rejected_count = normalized.rejected_count
 
@@ -1715,6 +2021,37 @@ async def _handle_update_peer_card(
                 + f"as a list of strings, {_PEER_CARD_LINE_FORMAT}."
             )
         return _empty_card_write(ctx, "update_peer_card", rejected_count, message)
+
+    own_words_note = ""
+    if _card_cite_levels() is not None:
+        # A whole-card rewrite: every line must rest on a stated fact, kept ones included.
+        normalized_peer_card, own_words_note = await _check_cited_card(
+            ctx, normalized_peer_card, card_cites
+        )
+        if not normalized_peer_card:
+            return _empty_card_write(
+                ctx, "update_peer_card", rejected_count,
+                "Not saved: no entry cites a stated fact, so the card is unchanged." + own_words_note,
+            )
+    elif settings.DREAM.CARD_OWN_WORDS:
+        async with tracked_db("tool.update_peer_card.read", read_only=True) as db:
+            current_card = await crud.get_peer_card(
+                db, ctx.workspace_name, observer=ctx.observer, observed=ctx.observed
+            )
+        current_keys = {_peer_card_entry_key(line) for line in current_card or []}
+        fresh = [
+            i
+            for i, line in enumerate(normalized_peer_card)
+            if _peer_card_entry_key(line) not in current_keys
+        ]
+        checked, own_words_note = await _card_own_words(
+            ctx, [normalized_peer_card[i] for i in fresh]
+        )
+        for i, line in zip(fresh, checked, strict=True):
+            normalized_peer_card[i] = line
+        normalized_peer_card = list(
+            {_peer_card_entry_key(line): line for line in normalized_peer_card}.values()
+        )
 
     if len(normalized_peer_card) > MAX_PEER_CARD_FACTS:
         logger.warning(
@@ -1771,6 +2108,7 @@ async def _handle_update_peer_card(
         accepted = len(normalized_peer_card)
         total = accepted + rejected_count
         success_content = f"{success_content} {normalized.rejection_feedback(f'{rejected_count} of {total}')}"
+    success_content += own_words_note
     return ToolResult(
         content=success_content,
         metadata={
@@ -1794,7 +2132,8 @@ async def _handle_edit_peer_card(
             "Peer card creation is disabled for this workspace/session configuration."
         )
 
-    additions = _normalize_peer_card_entries(_as_str_list(tool_input.get("add")))
+    add_items, card_cites = _split_card_cites(_as_str_list(tool_input.get("add")))
+    additions = _normalize_peer_card_entries(add_items)
     removals = [
         line
         for line in (
@@ -1819,6 +2158,14 @@ async def _handle_edit_peer_card(
             ctx, "edit_peer_card", additions.rejected_count, message
         )
 
+    # The member's own words in new lines, checked before the lock. At DREAM_CARD_LEVEL L0-L2, new
+    # lines must cite stated facts instead.
+    if _card_cite_levels() is not None:
+        additions.entries, own_words_note = await _check_cited_card(ctx, additions.entries, card_cites)
+        if not additions.entries and not removals:
+            return f"Not applied: nothing to add.{own_words_note}"
+    else:
+        additions.entries, own_words_note = await _card_own_words(ctx, additions.entries)
     removal_keys = {_peer_card_entry_key(line) for line in removals}
     async with ctx.db_lock, tracked_db("tool.edit_peer_card") as db:
         current = (
@@ -1852,6 +2199,8 @@ async def _handle_edit_peer_card(
             notes.append(
                 additions.rejection_feedback(f"{additions.rejected_count} of {total}")
             )
+        if own_words_note:
+            notes.append(own_words_note.strip())
         suffix = "".join(f" {note}" for note in notes)
 
         # A removal that misses is usually a paraphrase of an entry meant to be
@@ -2488,15 +2837,16 @@ async def _handle_delete_observations(
             observer=ctx.observer,
             observed=ctx.observed,
             history=ctx.history,
+            levels=settings.DREAM.DELETE_LEVELS or None,
         )
 
     deleted_ids = {doc_id for doc_id, _ in deleted}
-    for obs_id in observation_ids:
-        if obs_id not in deleted_ids:
-            logger.warning(
-                "Failed to delete observation %s (not found, already deleted, or wrong scope)",
-                obs_id,
-            )
+    missed = [obs_id for obs_id in observation_ids if obs_id not in deleted_ids]
+    for obs_id in missed:
+        logger.warning(
+            "Failed to delete observation %s (not found, already deleted, wrong scope, or a level dreams may not delete)",
+            obs_id,
+        )
 
     deleted_count = len(deleted)
     if deleted_count > 0 and ctx.run_id and ctx.agent_type and ctx.parent_category:
@@ -2517,8 +2867,15 @@ async def _handle_delete_observations(
     # +5: surface deleted_count + levels for DreamSpecialistEvent rollups.
     from src.utils.types import ToolResult
 
+    content = f"Deleted {deleted_count} observations"
+    if missed and settings.DREAM.DELETE_LEVELS:
+        content += (
+            f". Not deleted: {len(missed)} (not found, or not a "
+            + " / ".join(settings.DREAM.DELETE_LEVELS)
+            + " conclusion: facts the member stated are closed only by the supersede step, which reads their words)"
+        )
     return ToolResult(
-        content=f"Deleted {deleted_count} observations",
+        content=content,
         metadata={
             "deleted_count": deleted_count,
             "levels": [level for _, level in deleted],

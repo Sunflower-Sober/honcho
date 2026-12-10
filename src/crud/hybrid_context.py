@@ -40,6 +40,7 @@ from typing import Any
 
 from sqlalchemy import (
     Text,
+    and_,
     cast,
     func,
     literal,
@@ -136,6 +137,17 @@ class Item:
     superseded_by: str | None = None
     cited_by: frozenset[str] = frozenset()  # messages: facts that cite this message
     valid_from: dt.datetime | None = None
+    # TEMPORAL_RECALL_SOURCE: facts: the member message the fact cites, a short verbatim span of it,
+    # and whether this line shows the span (select_items).
+    source_id: str | None = None
+    source_span: str | None = None
+    show_span: bool = False
+    # sam-agreements (TEMPORAL_RECALL_AGREEMENTS): an agreement between the coach and the peer,
+    # shown in its own section while current.
+    agreement: bool = False
+    # TEMPORAL_RECALL_DREAM_NOTES: a dream's conclusion, shown in its own section as the coach's
+    # inference, never among the facts the member said.
+    inferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -469,8 +481,7 @@ async def _recent_cutoff(
     )
 
 
-def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
-    """The peer pair's live facts recorded by ``ref``: the candidates of every fact ranker."""
+def _fact_base_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
     D = models.Document
     return [
         D.tenant_id == models.scoped_tenant_id(),
@@ -478,6 +489,40 @@ def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datet
         live_document_row(workspace_name, peer_pair=(observer, observed)),
         or_(D.recorded_at.is_(None), D.recorded_at <= ref),
     ]
+
+
+def _fact_level_where() -> list[Any]:
+    """The level rules of recall; a row is a candidate when every condition holds."""
+    D = models.Document
+    where: list[Any] = []
+    levels = sorted(settings.TEMPORAL.RECALL_LEVELS)
+    if levels:  # The fact levels recall may show (empty: every level)
+        where.append(D.level.in_(levels))
+    if (not levels or "inductive" in levels) and settings.DREAM.INDUCTION_LEVEL == "L2":
+        # Of the inductive rows only the counts of occasions written at L2 show; older trait-style
+        # rows stay internal.
+        where.append(or_(D.level != "inductive", D.internal_metadata["pattern_type"].astext == "occasions"))
+    return where
+
+
+def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
+    """The peer pair's live facts recorded by ``ref``: the candidates of every fact ranker."""
+    return [*_fact_base_where(workspace_name, observer, observed, ref), *_fact_level_where()]
+
+
+async def _excluded_fact_ids(
+    db: AsyncSession, workspace_name: str, observer: str, observed: str, ref: dt.datetime
+) -> set[str]:
+    """The pair's live facts that the level rules keep out of recall (the member pack holds
+    them all): usually the few rows a dream wrote."""
+    D = models.Document
+    rules = _fact_level_where()
+    if not rules:
+        return set()
+    rows = await db.execute(
+        select(D.id).where(*_fact_base_where(workspace_name, observer, observed, ref), ~and_(*rules))
+    )
+    return {str(r[0]) for r in rows.all()}
 
 
 async def _fact_candidates(
@@ -507,13 +552,19 @@ async def _fact_side(
 ) -> tuple[dict[str, float], dict[str, vp.Row] | None]:
     """(fused scores, the member's fact rows by id when they came from the member pack)."""
     qv = qv if isinstance(qv, QueryVector) else QueryVector(qv)
-    stats_key = ("facts", models.scoped_tenant_id(), workspace_name, observer, observed)
+    stats_key = ("facts", models.scoped_tenant_id(), workspace_name, observer, observed,
+                 *sorted(settings.TEMPORAL.RECALL_LEVELS))
     if settings.TEMPORAL.VECTOR_PACK:
         view = await _pack_view(db, vp.FACT, workspace_name, observer, observed)
         if view is not None:
             ref_us = vp.us(ref)
             assert ref_us is not None
-            eligible = [r for r in view.rows() if r.recorded is None or r.recorded <= ref_us]
+            # The pack holds every live fact: the level rules take out the rows they exclude.
+            excluded = await _excluded_fact_ids(db, workspace_name, observer, observed, ref)
+            eligible = [
+                r for r in view.rows()
+                if (r.recorded is None or r.recorded <= ref_us) and r.id not in excluded
+            ]
             kw_ranks = await _keyword_in_memory(eligible, lexemes, word_lex, stats_key)
             # said DESC NULLS LAST, then id, as the SQL path orders them
             recent = [
@@ -546,16 +597,6 @@ async def _fact_side(
         )
         vector = [str(r[0]) for r in rows.all()]
     return fuse(vector, bm25, fuzzy_order, recent), None
-
-
-def _fact_where(workspace_name: str, observer: str, observed: str, ref: dt.datetime) -> list[Any]:
-    D = models.Document
-    return [
-        D.tenant_id == models.scoped_tenant_id(),
-        D.workspace_name == workspace_name,
-        live_document_row(workspace_name, peer_pair=(observer, observed)),
-        or_(D.recorded_at.is_(None), D.recorded_at <= ref),
-    ]
 
 
 def _message_where(workspace_name: str, observed: str, before: dt.datetime) -> list[Any]:
@@ -869,11 +910,36 @@ async def hybrid_peer_context(
                 await asyncio.gather(message_side, return_exceptions=True)
             raise
 
+        await _pin_agreements(db, workspace_name, observer, observed, ref, fact_scores)
         facts, messages = await _load_items(
-            db, workspace_name, fact_scores, msg_scores, words, fact_rows, msg_rows
+            db, workspace_name, fact_scores, msg_scores, words, observed, fact_rows, msg_rows
         )
 
     return _select_and_render(facts, messages, budget, ref, observed, tt, past)
+
+
+async def _pin_agreements(
+    db: AsyncSession, workspace_name: str, observer: str, observed: str, ref: dt.datetime,
+    fact_scores: dict[str, float],
+) -> None:
+    """sam-agreements: the TEMPORAL_RECALL_AGREEMENTS newest current agreements go to the top
+    of ``fact_scores``, whatever the query: how to speak to the peer and what the coach promised
+    hold in every reply. No-op when the setting is 0."""
+    n = settings.TEMPORAL.RECALL_AGREEMENTS
+    if not n:
+        return
+    D = models.Document
+    rows = await db.execute(
+        select(D.id).where(
+            *_fact_where(workspace_name, observer, observed, ref),
+            D.valid_to.is_(None),
+            D.internal_metadata["fact_kind"].astext == "agreement",
+        ).order_by(fact_said_at(D).desc().nulls_last(), D.id).limit(n)
+    )
+    ids = [str(r[0]) for r in rows.all()]
+    top = max(fact_scores.values(), default=0.0) + 1.0
+    for rank, rid in enumerate(ids):
+        fact_scores[rid] = top + (len(ids) - rank)  # newest first
 
 
 async def _overview_scores(
@@ -932,7 +998,8 @@ async def overview_peer_context(
         db = cast_session(BoundedSession(raw_db))
         ref = _aware(reference_time) or await _reference_time(db, workspace_name, observed)
         fact_scores, msg_scores = await _overview_scores(db, workspace_name, observer, observed, ref)
-        facts, messages = await _load_items(db, workspace_name, fact_scores, msg_scores, [])
+        await _pin_agreements(db, workspace_name, observer, observed, ref, fact_scores)
+        facts, messages = await _load_items(db, workspace_name, fact_scores, msg_scores, [], observed)
     return _select_and_render(facts, messages, budget, ref, observed, tt, past=False)
 
 
@@ -942,6 +1009,7 @@ async def _load_items(
     fact_scores: dict[str, float],
     msg_scores: dict[str, float],
     words: list[str],
+    observed: str = "",
     fact_rows: dict[str, vp.Row] | None = None,
     msg_rows: dict[str, vp.Row] | None = None,
 ) -> tuple[dict[str, Item], dict[str, Item]]:
@@ -950,38 +1018,58 @@ async def _load_items(
     ``msg_rows``: the member pack's rows, when the scores came from it (the same fields, in
     the same id order, with no read)."""
     D = models.Document
+    pinned = settings.TEMPORAL.RECALL_AGREEMENTS > 0  # sam-agreements: own section
+    notes = settings.TEMPORAL.RECALL_DREAM_NOTES  # Own section
     fact_ids = kw.ranked(fact_scores)[:150]
     facts: dict[str, Item] = {}
     missing: list[str] = []
+    levels = sorted(settings.TEMPORAL.RECALL_LEVELS)
+    rules = bool(levels) or pinned or notes
+
+    async def read_sql(ids: list[str], score: float | None, *, successors: bool) -> None:
+        sel = select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from,
+                     D.internal_metadata["fact_kind"].astext, D.level).where(
+            D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(ids),
+            *([D.deleted_at.is_(None), *([D.level.in_(levels)] if levels else [])] if successors else []),
+        ).order_by(D.id.collate("C"))  # id order: items with equal scores keep one order (select_items is stable)
+        for rid, content, said_at, valid_to, sup, valid_from, kind, level in (await db.execute(sel)).all():
+            facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid] if score is None else score,
+                              _aware(valid_to), sup, valid_from=_aware(valid_from),
+                              agreement=pinned and kind == "agreement", inferred=notes and level != "explicit")
+
     if fact_ids and fact_rows is not None:
-        for rid in sorted(fact_ids):
+        pack_ids = [i for i in fact_ids if i in fact_rows]
+        for rid in sorted(pack_ids):
             facts[rid] = _fact_item(fact_rows[rid], fact_scores[rid])
-        missing = sorted({f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts})
-        for rid in [m for m in missing if m in fact_rows]:
+        # A pinned agreement can lie outside the pack (it came from the source tables).
+        if len(pack_ids) < len(fact_ids):
+            await read_sql([i for i in fact_ids if i not in fact_rows], None, successors=False)
+        succ = sorted({f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts})
+        for rid in [m for m in succ if m in fact_rows]:
             facts[rid] = _fact_item(fact_rows[rid], 0.0)
+        # The pack rows carry no level or kind: the rules read them for the facts shown.
+        if rules and pack_ids:
+            for rid, kind, level in (await db.execute(
+                select(D.id, D.internal_metadata["fact_kind"].astext, D.level).where(
+                    D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
+                    D.id.in_([i for i in facts if i in fact_rows]),
+                )
+            )).all():
+                if rid not in fact_ids and levels and level not in levels:
+                    del facts[rid]  # a successor of a level recall does not show
+                else:
+                    facts[rid].agreement = pinned and kind == "agreement"
+                    facts[rid].inferred = notes and level != "explicit"
         # A successor outside this member's live facts is read as the SQL path reads it.
-        missing = [m for m in missing if m not in fact_rows]
+        missing = [m for m in succ if m not in fact_rows]
     elif fact_ids:
-        rows = await db.execute(
-            select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
-                D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name, D.id.in_(fact_ids)
-            ).order_by(D.id.collate("C"))  # id order: items with equal scores keep one order (select_items is stable)
-        )
-        for rid, content, said_at, valid_to, sup, valid_from in rows.all():
-            facts[rid] = Item("fact", rid, content, _aware(said_at), fact_scores[rid],
-                              _aware(valid_to), sup, valid_from=_aware(valid_from))
-        # A superseded fact is shown with its successor, so the reader sees what replaced it.
+        await read_sql(fact_ids, None, successors=False)
+        # A superseded fact is shown with its successor, so the reader sees what replaced it. A
+        # successor of a level recall does not show (a dream conclusion when TEMPORAL_RECALL_LEVELS
+        # is ["explicit"]) is not brought in.
         missing = [f.superseded_by for f in facts.values() if f.superseded_by and f.superseded_by not in facts]
     if missing:
-        rows = await db.execute(
-            select(D.id, D.content, fact_said_at(D), D.valid_to, D.superseded_by, D.valid_from).where(
-                D.tenant_id == models.scoped_tenant_id(), D.workspace_name == workspace_name,
-                D.id.in_(missing), D.deleted_at.is_(None),
-            ).order_by(D.id.collate("C"))
-        )
-        for rid, content, said_at, valid_to, sup, valid_from in rows.all():
-            facts[rid] = Item("fact", rid, content, _aware(said_at), 0.0,
-                              _aware(valid_to), sup, valid_from=_aware(valid_from))
+        await read_sql(missing, 0.0, successors=True)
 
     M = models.Message
     msg_ids = kw.ranked(msg_scores)[:100]
@@ -1010,7 +1098,36 @@ async def _load_items(
             messages[pid] = Item("message", pid, kw.snippet(content, words, MESSAGE_SNIPPET_CHARS),
                                  _aware(created_at), msg_scores[pid] * MESSAGE_WEIGHT,
                                  cited_by=frozenset(cites or ()))
+    if settings.TEMPORAL.RECALL_SOURCE and facts and observed:
+        await _attach_sources(db, workspace_name, observed, facts)
     return facts, messages
+
+
+async def _attach_sources(db: AsyncSession, workspace_name: str, observed: str, facts: dict[str, Item]) -> None:
+    """Give each fact the first message of the member it cites and a span of that message:
+    at most TEMPORAL_RECALL_SOURCE_CHARS characters, around the fact's own words."""
+    C, M = models.ConclusionSourceMessage, models.Message
+    rows = await db.execute(
+        select(C.conclusion_id, M.public_id, M.content)
+        .join(M, (M.tenant_id == C.tenant_id) & (M.workspace_name == C.workspace_name)
+              & (M.public_id == C.message_id))
+        .where(C.tenant_id == models.scoped_tenant_id(), C.workspace_name == workspace_name,
+               C.conclusion_id.in_(list(facts)), M.peer_name == observed)
+        .order_by(C.conclusion_id, C.position)
+    )
+    width = settings.TEMPORAL.RECALL_SOURCE_CHARS
+    for fid, mid, content in rows.all():
+        f = facts[fid]
+        if f.source_id is None:
+            f.source_id = mid
+            f.source_span = source_span(content, f.text, width)
+
+
+def source_span(message: str, fact: str, width: int) -> str:
+    """The part of ``message`` the fact rests on, verbatim: the whole message when it fits,
+    else a window around the first of the fact's words it holds. Double quotes become single
+    ones, so the span can sit inside the line's quotes."""
+    return kw.snippet(message, kw.query_words(fact), width).replace('"', "'")
 
 
 def _select_and_render(
@@ -1022,7 +1139,8 @@ def _select_and_render(
     for f in facts.values():
         if f.valid_to is not None and not past:
             f.score *= SUPERSEDED_WEIGHT
-    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, peer, tt)
+    chosen = select_items(list(facts.values()), list(messages.values()), budget, ref, peer, tt,
+                          sources=settings.TEMPORAL.RECALL_SOURCE)
     return render_within(chosen, ref, peer, tt, budget)
 
 
@@ -1119,15 +1237,18 @@ def _line(item: Item, ref: dt.datetime, tt: TimeTuning = NO_TUNING) -> str:
     when_said = UNKNOWN_LABEL if item.said_at is None else f"{d}, {age(item.said_at, ref)}"
     if item.kind == "message":
         return f'- [{when_said}] "{item.text}"'
+    said = f' (their words: "{item.source_span}")' if item.show_span and item.source_span else ""
     if item.valid_to is not None:
-        return f"- [{d} to {local_day(item.valid_to, ref).isoformat()}] {item.text}"
+        return f"- [{d} to {local_day(item.valid_to, ref).isoformat()}] {item.text}{said}"
     when = _note(item, ref, tt) if (tt.plan_clock or tt.event_days) else ""
-    return f"- [{when_said}] {item.text}{when}"
+    return f"- [{when_said}] {item.text}{when}{said}"
 
 
 SECTIONS = (
+    ("agreements", "Agreed between {peer} and the coach, still in place (date agreed):"),
     ("current", "Current facts (date said):"),
     ("passed", "Plans whose date has passed, outcome unknown (date said):"),
+    ("notes", "Coach's notes, inferred from what {peer} said, not said by {peer} (date noted):"),
     ("earlier", "Earlier facts, no longer current (date said to date replaced):"),
     ("message", "Past messages from {peer}:"),
 )
@@ -1146,6 +1267,10 @@ def _section(item: Item, ref: dt.datetime | None = None, tt: TimeTuning = NO_TUN
         return "message"
     if item.valid_to is not None:
         return "earlier"
+    if item.agreement:
+        return "agreements"
+    if item.inferred:
+        return "notes"
     if tt.plan_clock and ref is not None and _is_passed_plan(item, ref):
         return "passed"
     return "current"
@@ -1153,13 +1278,17 @@ def _section(item: Item, ref: dt.datetime | None = None, tt: TimeTuning = NO_TUN
 
 def select_items(
     facts: list[Item], messages: list[Item], budget: int, ref: dt.datetime, peer: str = "",
-    tt: TimeTuning = NO_TUNING,
+    tt: TimeTuning = NO_TUNING, *, sources: bool = False,
 ) -> list[Item]:
     """Items in fused-score order while they fit ``budget`` tokens (section headings
     counted, chars / 4 over the whole text). A kept superseded fact brings its successor
     along when that fits. Items are costed as OFF renders them (bare text, no time notes), so
     the time notes never change which items are kept (render_within then holds the text to
-    the budget). ``tt`` is accepted for callers and not used."""
+    the budget). ``tt`` is accepted for callers and not used.
+
+    ``sources`` off: a message that a kept fact cites is skipped. On: it is not, and a fact shows
+    the span of the message it cites unless that message is already on the list, as a message or as
+    an earlier fact's span; the span is in the fact's cost."""
     del tt
     by_id = {f.id: f for f in facts}
     pool = sorted([*facts, *messages], key=lambda i: -i.score)
@@ -1168,8 +1297,12 @@ def select_items(
     sections: set[str] = set()
     used = 0  # characters, newlines included
 
+    spans: set[str] = set()  # source messages already shown, as a message or a span
+
     def cost(it: Item) -> int:
         """Characters this item adds to the rendered text, its heading included."""
+        it.show_span = bool(sources and it.source_span and it.source_id not in chosen_ids
+                            and it.source_id not in spans)
         sec = _section(it, ref, OFF)
         head = 0 if sec in sections else len(_heading(sec, OFF).format(peer=peer)) + 1
         return head + len(_line(it, ref, OFF)) + 1
@@ -1178,7 +1311,7 @@ def select_items(
         nonlocal used
         if it.id in chosen_ids:
             return False
-        if it.cited_by & chosen_ids:
+        if not sources and it.cited_by & chosen_ids:
             # A kept fact already says what this message says; the budget is better
             # spent on something new.
             return False
@@ -1189,6 +1322,8 @@ def select_items(
         chosen.append(it)
         chosen_ids.add(it.id)
         sections.add(_section(it, ref, OFF))
+        if it.show_span and it.source_id:
+            spans.add(it.source_id)
         return True
 
     for it in pool:
@@ -1196,6 +1331,10 @@ def select_items(
             continue
         if take(it) and it.superseded_by and it.superseded_by in by_id:
             take(by_id[it.superseded_by])
+    for it in chosen:
+        # A message taken after the fact that showed its span: the message says it in full.
+        if it.show_span and it.source_id in chosen_ids:
+            it.show_span = False
     return chosen
 
 

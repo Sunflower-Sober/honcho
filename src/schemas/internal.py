@@ -62,6 +62,31 @@ class DocumentMetadata(BaseModel):
         default=None,
         description="Confidence level (high, medium, low) -- only applicable for inductive documents",
     )
+    # (deriver/verify.py)
+    verify: str | None = Field(
+        default=None,
+        description="Verify pass outcome: kept, repaired, or pending (not checked yet)",
+    )
+    verify_kind: str | None = Field(
+        default=None, description="Kind of error the verify pass repaired"
+    )
+    verified_from: str | None = Field(
+        default=None, description="The text before the verify pass repaired it"
+    )
+    # sam-agreements (DERIVER_AGREEMENTS_ENABLED)
+    fact_kind: str | None = Field(
+        default=None,
+        description='"agreement": an agreement between the coach and the peer; None: a fact about the peer',
+    )
+    agreement_type: str | None = Field(
+        default=None, description="style, promise or tool -- agreements only"
+    )
+    # DERIVER_SUBJECT_KEYS, or the subject tagger: the thing whose value the fact states ("job",
+    # "partner", "medication: sertraline"); "" when it states no one-value thing. Supersede takes
+    # same-subject facts as candidates.
+    subject: str | None = Field(
+        default=None, description="Short key of the thing whose value the fact states"
+    )
 
 
 class DocumentCreate(DocumentBase):
@@ -101,7 +126,7 @@ class ObservationInput(BaseModel):
     premises: list[str] | None = None
     sources: list[str] | None = None
     pattern_type: (
-        Literal["preference", "behavior", "personality", "tendency", "correlation"]
+        Literal["preference", "behavior", "personality", "tendency", "correlation", "occasions"]
         | None
     ) = None
     confidence: Literal["high", "medium", "low"] | None = None

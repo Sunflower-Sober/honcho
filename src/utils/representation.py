@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -91,6 +91,16 @@ class ObservationMetadata(BaseModel):
         description="Public ids of the messages cited as evidence, in citation order",
     )
     session_name: str | None = None
+    # The verify pass's outcome (deriver/verify.py); None when it is off.
+    verify: str | None = None
+    verify_kind: str | None = None
+    verified_from: str | None = None
+    # sam-agreements: "agreement" for an agreement between the coach and the peer
+    # (deriver/prompts.py, DERIVER_AGREEMENTS_ENABLED); None for a fact about the peer.
+    fact_kind: str | None = None
+    agreement_type: str | None = None  # style | promise | tool
+    # DERIVER_SUBJECT_KEYS: normalized subject key; None when off.
+    subject: str | None = None
 
 
 class ExplicitObservationBase(BaseModel):
@@ -104,6 +114,51 @@ class ExplicitObservationBase(BaseModel):
         ),
     )
     content: str = Field(description="The explicit observation")
+
+
+class ExplicitObservationWithSubject(ExplicitObservationBase):
+    """DERIVER_SUBJECT_KEYS: an explicit fact with its subject key."""
+
+    subject: str = Field(
+        default="",
+        description=(
+            "Short key of the one thing whose current value this fact states, which can change "
+            "over time (job, partner, medication: <name>, quit plan); empty when none"
+        ),
+    )
+
+
+def normalize_subject(value: str | None) -> str | None:
+    """A subject key as stored: lower case, single spaces, at most 60 characters; None for no
+    value, "" for a fact that states no one-value thing."""
+    if value is None:
+        return None
+    s = " ".join(str(value).lower().split()).strip(" .")
+    return s[:60]
+
+
+AgreementType = Literal["style", "promise", "tool"]
+
+
+class AgreementObservationBase(BaseModel):
+    """sam-agreements: something the coach and the peer agreed (DERIVER_AGREEMENTS_ENABLED)."""
+
+    source_indices: list[int] = Field(
+        default_factory=list,
+        description=(
+            "idx values of the messages the agreement rests on: the coach's message that "
+            "offers or promises it (when there is one) and the peer's message that asks for "
+            "or accepts it."
+        ),
+    )
+    type: AgreementType = Field(
+        default="promise",
+        description=(
+            "style: how the peer wants the coach to talk to them; promise: something the "
+            "coach said it will do for the peer; tool: a technique or plan the two made together"
+        ),
+    )
+    content: str = Field(description="The agreement, naming the coach and the peer")
 
 
 class DeductiveObservationBase(BaseModel):
@@ -205,6 +260,40 @@ class PromptRepresentation(BaseModel):
                 normalized.append(item)
             return normalized
         return v
+
+
+class PromptRepresentationWithAgreements(PromptRepresentation):
+    """The deriver's output when DERIVER_AGREEMENTS_ENABLED is on."""
+
+    agreements: list[AgreementObservationBase] = Field(
+        default_factory=list,
+        description="Agreements between the coach and the peer made, changed or ended in these messages",
+    )
+
+
+class PromptRepresentationWithSubjects(PromptRepresentation):
+    """The deriver's output when DERIVER_SUBJECT_KEYS is on."""
+
+    explicit: list[ExplicitObservationWithSubject] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description="Facts LITERALLY stated by the user - direct quotes or clear paraphrases only, no interpretation or inference.",
+        default_factory=list,
+    )
+
+
+class PromptRepresentationWithAgreementsAndSubjects(PromptRepresentationWithAgreements):
+    """The deriver's output when DERIVER_AGREEMENTS_ENABLED and DERIVER_SUBJECT_KEYS are on."""
+
+    explicit: list[ExplicitObservationWithSubject] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description="Facts LITERALLY stated by the user - direct quotes or clear paraphrases only, no interpretation or inference.",
+        default_factory=list,
+    )
+
+
+def deriver_response_model(agreements: bool, subjects: bool) -> type[PromptRepresentation]:
+    """The deriver's structured output class for the two switches."""
+    if subjects:
+        return PromptRepresentationWithAgreementsAndSubjects if agreements else PromptRepresentationWithSubjects
+    return PromptRepresentationWithAgreements if agreements else PromptRepresentation
 
 
 class ExplicitObservation(ExplicitObservationBase, ObservationMetadata):
@@ -767,6 +856,28 @@ class Representation(BaseModel):
                     message_ids=message_ids,
                     source_message_ids=list(dict.fromkeys(source_message_ids)),
                     session_name=session_name,
+                    subject=normalize_subject(getattr(explicit, "subject", None)),
+                )
+            )
+
+        # sam-agreements: saved as explicit facts tagged fact_kind="agreement".
+        for agreement in getattr(prompt_representation, "agreements", None) or []:
+            cited = [
+                prompt_message_ids[i]
+                for i in agreement.source_indices
+                if 0 <= i < len(prompt_message_ids)
+            ]
+            if not agreement.content.strip():
+                continue
+            explicit_observations.append(
+                ExplicitObservation(
+                    content=agreement.content,
+                    created_at=created_at,
+                    message_ids=message_ids,
+                    source_message_ids=list(dict.fromkeys(cited)),
+                    session_name=session_name,
+                    fact_kind="agreement",
+                    agreement_type=agreement.type,
                 )
             )
 

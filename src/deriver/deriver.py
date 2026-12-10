@@ -8,6 +8,7 @@ from src import crud
 from src.config import ConfiguredModelSettings, settings
 from src.crud import vector_pack
 from src.crud.representation import RepresentationManager
+from src.crud.subject_keys import subject_vocabulary
 from src.crud.temporal_facts import apply_temporal_backlog, more_work_pending
 from src.dependencies import tracked_db
 from src.exceptions import EmptyRepresentationError, RepresentationSaveError
@@ -26,7 +27,11 @@ from src.telemetry.prometheus.metrics import (
 )
 from src.telemetry.sentry import with_sentry_transaction
 from src.utils.config_helpers import get_configuration
-from src.utils.representation import PromptRepresentation, Representation
+from src.utils.representation import (
+    PromptRepresentation,
+    Representation,
+    deriver_response_model,
+)
 from src.utils.retryable_errors import is_retryable_error
 from src.utils.tokens import estimate_tokens, track_deriver_input_tokens
 
@@ -35,6 +40,7 @@ from .prompts import (
     format_deriver_message,
     minimal_deriver_prompt,
 )
+from .verify import earlier_messages, verify_due, verify_explicit, verify_pending
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +147,48 @@ async def process_representation_tasks_batch(
     )
 
     # Build prompt
+    agreements = settings.DERIVER.AGREEMENTS_ENABLED
+    # Each fact gets a subject key; the peer's known keys are offered.
+    subject_keys = settings.DERIVER.SUBJECT_KEYS
+    known_subjects: list[str] | None = None
+    if subject_keys:
+        try:
+            known_subjects = await subject_vocabulary(
+                latest_message.workspace_name,
+                observers[0] if observers else observed,
+                observed,
+            )
+        except Exception:  # noqa: BLE001 - the batch runs with no known keys
+            logger.warning("subject keys: vocabulary not read", exc_info=True)
+            known_subjects = []
+    # At L1 and L2 the deriver also sees the session's earlier messages, only to settle who "she" is
+    # or which amount or date an earlier message gave.
+    level = settings.DERIVER.INFERENCE_LEVEL
+    earlier = ""
+    if level in ("L1", "L2") and settings.DERIVER.CONTEXT_MESSAGES:
+        try:
+            from src.deriver.verify import earlier_messages  # noqa: PLC0415
+
+            before = await earlier_messages(
+                latest_message.workspace_name,
+                earliest_message.session_name,
+                earliest_message.id,
+                n=settings.DERIVER.CONTEXT_MESSAGES,
+            )
+            earlier = "\n".join(
+                format_deriver_message(f"e{i + 1}", m.peer_name, observed, m.created_at, m.content)
+                for i, m in enumerate(before)
+            )
+        except Exception:  # noqa: BLE001 - the batch runs without the earlier messages
+            logger.warning("deriver: earlier messages not read", exc_info=True)
     prompt = minimal_deriver_prompt(
         peer_id=observed,
         messages=formatted_messages,
         custom_instructions=custom_instructions,
+        agreements=agreements,
+        subjects=known_subjects,
+        level=level,
+        earlier=earlier,
     )
 
     context_prep_duration = (time.perf_counter() - overall_start) * 1000
@@ -171,7 +215,7 @@ async def process_representation_tasks_batch(
         if not isinstance(content, PromptRepresentation):
             # A provider refusal comes back as its text, not the model.
             parse_class = "content_filtered"
-        elif content.explicit:
+        elif content.explicit or getattr(content, "agreements", None):
             return
         else:
             parse_class = degraded_response_parse_class(response)
@@ -191,7 +235,7 @@ async def process_representation_tasks_batch(
         model_config=model_config,
         prompt=prompt,
         max_tokens=max_tokens,
-        response_model=PromptRepresentation,
+        response_model=deriver_response_model(agreements, subject_keys),
         json_mode=True,
         max_input_tokens=settings.DERIVER.MAX_INPUT_TOKENS,
         enable_retry=True,
@@ -254,6 +298,49 @@ async def process_representation_tasks_batch(
         latest_message.created_at,
     )
 
+    # Check each new fact against the messages it cites (verify.py).
+    verify_stats = None
+    grouped = settings.DERIVER.VERIFY_GROUP_MIN > 0
+    if settings.DERIVER.VERIFY_ENABLED and observations.explicit and message_ids:
+        earlier = []
+        try:
+            if not grouped:  # grouped: the later call reads its own window
+                earlier = await earlier_messages(
+                    latest_message.workspace_name,
+                    earliest_message.session_name,
+                    earliest_message.id,
+                )
+        except Exception:  # noqa: BLE001 - the check runs on the batch alone
+            logger.warning("fact verify: earlier messages not read", exc_info=True)
+            earlier = []
+        verified, verify_stats = await verify_explicit(
+            observations.explicit,
+            messages,
+            earlier=earlier,
+            observed=observed,
+            workspace_name=latest_message.workspace_name,
+            observer=observers[0] if observers else None,
+            call=not grouped,
+        )
+        observations.explicit = verified
+        log_performance_metrics(
+            "fact_verify",
+            f"{latest_message.id}_{observed}",
+            [
+                ("facts", verify_stats.facts, "count"),
+                ("kept", verify_stats.kept, "count"),
+                ("repaired", verify_stats.repaired, "count"),
+                ("dropped", verify_stats.dropped, "count"),
+                ("pending", verify_stats.pending, "count"),
+                ("input_tokens", verify_stats.input_tokens, "tokens"),
+                ("output_tokens", verify_stats.output_tokens, "tokens"),
+                *(
+                    (f"kind_{k}", v, "count")
+                    for k, v in sorted(verify_stats.kinds.items())
+                ),
+            ],
+        )
+
     agg_representation_result = crud.CreateDocumentsResult()
     successful_observer_count = 0
     save_errors: list[tuple[str, Exception]] = []
@@ -305,6 +392,41 @@ async def process_representation_tasks_batch(
                     "Failed to save representation for observer %s", observer
                 )
                 save_errors.append((observer, e))
+
+    # Facts a failed verify call left pending, checked once the call works.
+    if (
+        settings.DERIVER.VERIFY_ENABLED
+        and successful_observer_count
+        and verify_stats is not None
+        and (grouped or not verify_stats.pending)
+    ):
+        for observer in observers:
+            try:
+                if grouped and not await verify_due(
+                    latest_message.workspace_name, observer, observed
+                ):
+                    continue
+                pending_stats = await verify_pending(
+                    latest_message.workspace_name, observer, observed
+                )
+                if pending_stats is not None:
+                    log_performance_metrics(
+                        "fact_verify_pending",
+                        f"{latest_message.id}_{observer}_{observed}",
+                        [
+                            ("facts", pending_stats.facts, "count"),
+                            ("kept", pending_stats.kept, "count"),
+                            ("repaired", pending_stats.repaired, "count"),
+                            ("dropped", pending_stats.dropped, "count"),
+                            ("still_pending", pending_stats.pending, "count"),
+                            ("input_tokens", pending_stats.input_tokens, "tokens"),
+                            ("output_tokens", pending_stats.output_tokens, "tokens"),
+                        ],
+                    )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "fact verify pending pass failed for %s/%s", observer, observed
+                )
 
     # sam-temporal: date the new conclusions and close the ones they contradict, once per
     # backlog: while more work for this peer waits in the queue, the batch that leaves

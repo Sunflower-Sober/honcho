@@ -235,6 +235,12 @@ async def same(
 
 
 @pytest.fixture(autouse=True)
+def _recall_all_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The member pack carries no fact level: these tests compare it with recall that has no level filter."""
+    monkeypatch.setattr(settings.TEMPORAL, "RECALL_LEVELS", [])
+
+
+@pytest.fixture(autouse=True)
 def _fresh_pack_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """Recall never builds a pack; tests build and fold explicitly."""
     vp.cache_clear()
@@ -917,3 +923,53 @@ async def test_drop_all_empties_the_pack_tables_and_stops_the_log(db_session: As
     C = models.VectorPackChange
     assert await db_session.scalar(select(func.count()).select_from(C)) == 0
     assert await vp.drop_all() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agreements,notes", [(0, False), (3, True)])
+async def test_pack_recall_applies_the_level_rules_like_the_source(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    agreements: int,
+    notes: bool,
+):
+    """With levels explicit+inductive (the production default), dream level L2, and optionally
+    pinned agreements and dream notes, the pack path reads the same facts as the source path
+    and still serves the recall."""
+    m = Member(db_session, 21)
+    await m.build()
+    D = models.Document
+    ids = list(m.facts)
+    kinds = (
+        [("deductive", None, None)] * 14
+        + [("contradiction", None, None)] * 6
+        + [("inductive", "occasions", None)] * 10
+        + [("inductive", "trait", None)] * 10
+        + [("explicit", None, "agreement")] * 6
+    )
+    for fid, (level, pattern, kind) in zip(ids, kinds, strict=False):
+        d = (await db_session.execute(select(D).where(D.id == fid))).scalar_one()
+        d.level = level
+        meta = dict(d.internal_metadata or {})
+        if pattern:
+            meta["pattern_type"] = pattern
+        if kind:
+            meta["fact_kind"] = kind
+        d.internal_metadata = meta
+    # a closed fact whose successor is a dream conclusion of a level recall does not show
+    old = (await db_session.execute(select(D).where(D.id == ids[60]))).scalar_one()
+    old.superseded_by = ids[0]  # ids[0] is deductive
+    old.valid_to = m.t
+    await db_session.commit()
+    await build_packs(m)
+    monkeypatch.setattr(settings.TEMPORAL, "RECALL_LEVELS", ["explicit", "inductive"])
+    monkeypatch.setattr(settings.DREAM, "INDUCTION_LEVEL", "L2")
+    monkeypatch.setattr(settings.TEMPORAL, "RECALL_AGREEMENTS", agreements)
+    monkeypatch.setattr(settings.TEMPORAL, "RECALL_DREAM_NOTES", notes)
+    before = dict(vp.counts)
+    await same(m, monkeypatch, n=6)
+    assert vp.counts["fact_pack"] == before["fact_pack"] + 6
+    # and the rules did something: a deductive fact is never chosen
+    q, e = m.query()
+    _, chosen = await recall(m, q, e, True, monkeypatch)
+    assert not {i for k, i in chosen if k == "fact"} & set(ids[:20])
