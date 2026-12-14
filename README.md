@@ -9,35 +9,67 @@
 ---
 
 > **This is a fork of [Honcho](https://github.com/plastic-labs/honcho) by Plastic Labs**, kept by
-> Sunflower Sober. It is licensed under the same AGPL-3.0 licence as upstream (see `LICENSE`).
+> Sunflower Sober. It is not affiliated with or endorsed by Plastic Labs. It is licensed under the
+> same AGPL-3.0 licence as upstream (see `LICENSE`, and `THIRD_PARTY_NOTICES.md` for the parts
+> translated from PostgreSQL).
 >
-> Changes from upstream Honcho 3.8.0:
+> We run it as the memory of Sam, the AI coach in the Sunflower app, and publish here the source of
+> every version we run in production. Please report bugs in Honcho itself
+> [upstream](https://github.com/plastic-labs/honcho/issues).
+>
+> Modified by Sunflower Sober from December 2026 on. The base is Honcho 3.8.0 (upstream commit
+> `5a824da4`). Changes from it:
 >
 > - **Dated facts.** Conclusions carry `valid_from`, `valid_to`, `recorded_at` and `superseded_by`.
->   When the deriver writes a new fact that contradicts an older one, it closes the older one, so
->   recall shows what is true now (`src/crud/temporal_facts.py`, `src/utils/temporal.py`).
+>   When the deriver writes a new fact that contradicts an older one, a model call
+>   decides whether the older one ends, so recall can show what is true now (`src/crud/temporal_facts.py`, `src/utils/temporal.py`).
 > - **Hybrid recall.** The peer context call fuses vector search with keyword (BM25) and fuzzy
->   (trigram) matches, so names, numbers and rare words are found even when embeddings miss them
->   (`src/crud/hybrid_context.py`, `src/utils/keyword.py`, a migration for the indexes).
-> - **`POST /peers/{peer}/context`.** The same call as `GET`, with the fields in a JSON body, so the
->   user's message never appears in a URL or an access log. The uvicorn access log is off.
+>   (trigram) matches, so names, numbers and rare words can be found when embeddings miss them
+>   (`src/crud/hybrid_context.py`, `src/utils/keyword.py`, a migration for the indexes). Off
+>   by default; `sam/compose.yml` turns it on.
+> - **`POST /peers/{peer}/context`.** The options of `GET` in a JSON body (plus `recall_tuning`),
+>   so the user's message is not in the URL, where request logs record it. `GET` still takes it
+>   as a query parameter.
 > - **`sam/`.** A Docker Compose stack and `config.toml` for running and testing the fork locally,
 >   with the dream schedule stated explicitly. `tests_sam/` holds the fork's own tests.
 > - **Dreams and the card follow supersede.** A dream conclusion built on a fact a new fact
 >   replaces is shown to the supersede judge with it. A close of a fact the peer card states queues
 >   a card refresh that is shown the ended fact and what replaced it (`src/crud/card_staleness.py`).
 >   An omni dream that leaves the peer with no card queues a card rebuild.
-> - **No HNSW index on message embeddings.** Every message search here filters to one user, and
->   the index made bulk imports slow. A tenant that needs search across many
+> - **No HNSW index on message embeddings.** Our deployment searches one user's messages at a
+>   time and does not need it; it made bulk imports slow. A tenant that needs search across many
 >   users' messages needs an index again (a partial or per-workspace one); the downgrade of
 >   migration `f3a7c1e9d2b4` rebuilds the old one.
->
 > - **Dream timers survive a restart.** Dream timers live in the deriver process. At start the
 >   deriver sets them again from the database with the time each has left
 >   (`DreamScheduler.rearm`, `dream_due.list_upcoming_dreams`). The scheduler stays `deriver`:
 >   `api` mode moves the dream poll, the reconciler and stale-claim cleanup into the API, which
 >   runs with CPU only during requests in production.
-
+> - **Facts are checked against the messages.** A second model call compares new facts with the
+>   messages they cite and repairs or drops what was not said (`src/deriver/verify.py`). It runs in
+>   groups, so a fact can be recalled before its check; if a call fails, the facts are checked again
+>   later.
+> - **Less inference.** By default a dream's new peer card entries must cite a stated fact, dream
+>   patterns are written as counts of occasions, and dreams cannot delete stated facts.
+> - **One rule for dates.** Hybrid recall shows the time a fact was said, never the time it was stored
+>   (`src/utils/said_time.py`). The upstream representation still falls back to the stored time. Dates outside a sane range get a 422 at the API.
+> - **Vector packs (off by default).** A compact copy of one user's vectors, so recall can skip most
+>   database reads (`src/crud/vector_pack.py`).
+> - **Operations.** A request log with route templates and timings only, and the deployed commit in
+>   `GET /health`.
+>
+> **Running it.** Hybrid recall needs PostgreSQL 16 or newer. `sam/compose.yml` uses 17. The setup
+> steps further down are upstream's: clone this repository instead of upstream, and use a newer
+> Postgres than their examples.
+>
+> **Peer-scoped keys.** Hybrid recall, with or without a search query, can return messages the
+> `target` peer wrote. A key scoped to the observer is not checked against the sessions those
+> messages came from. We give each user their own workspace and call the API only from our backend.
+> If several users share a workspace, do not hand out peer-scoped keys for the context routes.
+>
+> **Versions.** Each version that ran in production has a tag, `sam-<date>-<build>`. Its code is the
+> code we deployed; some comments were shortened and `THIRD_PARTY_NOTICES.md` was added for this
+> release. The newest tag is the latest version published here; `main` may add documentation.
 
 ![Static Badge](https://img.shields.io/badge/Server-3.8.0-blue)
 [![PyPI version](https://img.shields.io/pypi/v/honcho-ai.svg)](https://pypi.org/project/honcho-ai/)
@@ -392,7 +424,7 @@ Honcho is open source under AGPL-3.0. To **run** a personal instance, install th
 ### Quick start (from source, Docker)
 
 ```bash
-git clone https://github.com/plastic-labs/honcho.git
+git clone https://github.com/Sunflower-Sober/honcho.git
 cd honcho
 cp docker-compose.yml.example docker-compose.yml
 cp .env.template .env       # set LLM_OPENAI_API_KEY (see "LLM provider" below for OpenRouter etc.)
@@ -421,7 +453,7 @@ Redis is optional; caching is off by default (`CACHE_ENABLED=false`).
 1. **Clone and install**
 
 ```bash
-git clone https://github.com/plastic-labs/honcho.git
+git clone https://github.com/Sunflower-Sober/honcho.git
 cd honcho
 uv sync
 ```
@@ -437,7 +469,7 @@ On Ubuntu/Debian:
 # Ubuntu 24.04:
 sudo apt install postgresql-16 postgresql-16-pgvector
 # Debian 12:
-sudo apt install postgresql-15 postgresql-15-pgvector
+sudo apt install postgresql-17 postgresql-17-pgvector
 # Other versions: add the PostgreSQL APT repo (apt.postgresql.org) first.
 
 sudo -u postgres psql -c "CREATE ROLE honcho LOGIN PASSWORD 'honcho';"
